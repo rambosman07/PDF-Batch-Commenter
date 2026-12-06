@@ -3230,7 +3230,7 @@ class PdfBatchCommentApp(tk.Tk):
 def main() -> None:
     if sys.platform == "win32":
         try:
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("PdfTopluYorum.DesktopApp")
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("PdfBatchCommenter.DesktopApp")
         except Exception:
             pass
     app = PdfBatchCommentApp()

@@ -72,7 +72,7 @@ It is especially useful for building a personal vocabulary or glossary while rea
 ## Getting Started
 
 ### Option 1: Standalone `.exe` (Recommended)
-1. Download `PDF_Toplu_Yorum.exe` from the [Releases](https://github.com/rambosman07/PDF-TopluYorum/releases) page.
+1. Download `PDF-Batch-Commenter.exe` from the [Releases](https://github.com/rambosman07/PDF-Batch-Commenter/releases) page.
 2. Double-click to run on Windows 10/11 — no Python installation required.
 
 > [!NOTE]
@@ -116,8 +116,8 @@ python test_gui_settings.py
 | `pending_store.py` | Persistent queue for changes made while the target PDF is open |
 | `settings_store.py` | Persistent user preferences stored in `%APPDATA%` |
 | `build_exe.ps1` | PowerShell build script for packaging a standalone single-file executable |
-| `PDF_Toplu_Yorum.spec` | PyInstaller build specification bundling dictionary data, version info, and app icons |
-| `version_info.txt` | Windows PE version and product metadata (`PDF Toplu Yorum`) |
+| `PDF-Batch-Commenter.spec` | PyInstaller build specification bundling dictionary data, version info, and app icons |
+| `version_info.txt` | Windows PE version and product metadata (`PDF Batch Commenter`) |
 | `.github/workflows/build.yml` | GitHub Actions workflow running tests and building the Windows `.exe` + SHA-256 checksum |
 | `docs/` | English and Turkish application screenshots used in the READMEs |
 | `test_engine.py` | Unit tests for the PDF engine, matching rules, word families, and pending queue |

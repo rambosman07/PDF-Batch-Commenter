@@ -72,7 +72,7 @@
 ## Başlangıç
 
 ### Seçenek 1: Tek Dosya `.exe` (Önerilen)
-1. [Releases](https://github.com/rambosman07/PDF-TopluYorum/releases) sayfasından `PDF_Toplu_Yorum.exe` dosyasını indirin.
+1. [Releases](https://github.com/rambosman07/PDF-Batch-Commenter/releases) sayfasından `PDF-Batch-Commenter.exe` dosyasını indirin.
 2. Windows 10/11'de çift tıklayarak doğrudan çalıştırın — Python kurulumu gerekmez.
 
 > [!NOTE]
@@ -116,8 +116,8 @@ python test_gui_settings.py
 | `pending_store.py` | Hedef PDF açıkken yapılan değişiklikler için kalıcı bekleme kuyruğu |
 | `settings_store.py` | `%APPDATA%` içinde saklanan kalıcı kullanıcı ayarları |
 | `build_exe.ps1` | Tek dosya `.exe` paketlemesi için PowerShell derleme betiği |
-| `PDF_Toplu_Yorum.spec` | Sözlük verilerini, sürüm bilgisini ve uygulama ikonlarını paketleyen PyInstaller yapılandırması |
-| `version_info.txt` | Windows ürün ve sürüm üst verileri (`PDF Toplu Yorum`) |
+| `PDF-Batch-Commenter.spec` | Sözlük verilerini, sürüm bilgisini ve uygulama ikonlarını paketleyen PyInstaller yapılandırması |
+| `version_info.txt` | Windows ürün ve sürüm üst verileri (`PDF Batch Commenter`) |
 | `.github/workflows/build.yml` | Testleri çalıştırıp Windows `.exe` ve SHA-256 özeti üreten GitHub Actions iş akışı |
 | `docs/` | README dosyalarında kullanılan İngilizce ve Türkçe ekran görüntüleri |
 | `test_engine.py` | PDF motoru, eşleştirme kuralları, kelime ailesi ve bekleyen kuyruk birim testleri |

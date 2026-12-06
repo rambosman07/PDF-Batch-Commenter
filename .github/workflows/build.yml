@@ -32,18 +32,18 @@ jobs:
         run: |
           .\.venv\Scripts\python.exe test_engine.py
 
-      - name: Build PDF_Toplu_Yorum.exe
+      - name: Build PDF-Batch-Commenter.exe
         shell: pwsh
         run: |
           powershell -ExecutionPolicy Bypass -File build_exe.ps1
-          $hash = (Get-FileHash PDF_Toplu_Yorum.exe -Algorithm SHA256).Hash
-          "$hash  PDF_Toplu_Yorum.exe" | Out-File -Encoding ascii SHA256SUMS.txt
+          $hash = (Get-FileHash PDF-Batch-Commenter.exe -Algorithm SHA256).Hash
+          "$hash  PDF-Batch-Commenter.exe" | Out-File -Encoding ascii SHA256SUMS.txt
           Get-Content SHA256SUMS.txt
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: PDF_Toplu_Yorum-windows
+          name: PDF-Batch-Commenter-windows
           path: |
-            PDF_Toplu_Yorum.exe
+            PDF-Batch-Commenter.exe
             SHA256SUMS.txt

@@ -17,12 +17,12 @@ VSVersionInfo(
           "040904B0",
           [
             StringStruct("CompanyName", "Hasan Osman"),
-            StringStruct("FileDescription", "PDF Toplu Yorum"),
+            StringStruct("FileDescription", "PDF Batch Commenter"),
             StringStruct("FileVersion", "1.0.0.0"),
-            StringStruct("InternalName", "PDF Toplu Yorum"),
+            StringStruct("InternalName", "PDF Batch Commenter"),
             StringStruct("LegalCopyright", "Copyright (C) 2026 Hasan Osman (GNU AGPL-3.0)"),
-            StringStruct("OriginalFilename", "PDF Toplu Yorum.exe"),
-            StringStruct("ProductName", "PDF Toplu Yorum"),
+            StringStruct("OriginalFilename", "PDF-Batch-Commenter.exe"),
+            StringStruct("ProductName", "PDF Batch Commenter"),
             StringStruct("ProductVersion", "1.0.0"),
           ],
         )

@@ -52,7 +52,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name="PDF_Toplu_Yorum",
+    name="PDF-Batch-Commenter",
     icon=os.path.join(project_dir, "app_icon.ico"),
     version=os.path.join(project_dir, "version_info.txt"),
     debug=False,
