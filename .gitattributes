@@ -1,0 +1,9 @@
+* text=auto
+*.py text eol=lf
+*.md text eol=lf
+*.ps1 text eol=crlf
+*.yml text eol=lf
+*.gz binary
+*.ico binary
+*.png binary
+*.jpg binary

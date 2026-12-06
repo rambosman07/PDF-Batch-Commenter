@@ -24,6 +24,7 @@ OMW_ZIP_URL = "https://raw.githubusercontent.com/nltk/nltk_data/gh-pages/package
 # (dil_kodu, görünen_ad, omw_zip_ici_yol)
 SUPPORTED_LANGUAGES: List[Tuple[str, str, Optional[str]]] = [
     ("en", "İngilizce", None),
+    ("tr", "Türkçe", None),
     ("fra", "Fransızca", "omw-1.4/fra/wn-data-fra.tab"),
     ("jpn", "Japonca", "omw-1.4/jpn/wn-data-jpn.tab"),
     ("spa", "İspanyolca", "omw-1.4/spa/wn-data-spa.tab"),
@@ -51,6 +52,94 @@ _POS_LABELS = {
 }
 
 _DB_CACHE: Dict[str, Dict[str, List[List[str]]]] = {}
+_POS_INDEX_CACHE: Dict[str, Dict[str, str]] = {}
+
+_EN_CLOSED_POS: Dict[str, str] = {
+    # Prepositions
+    **{
+        w: "prep."
+        for w in (
+            "about", "above", "across", "after", "against", "along", "amid", "amidst",
+            "among", "amongst", "around", "before", "behind", "below", "beneath",
+            "beside", "besides", "between", "beyond", "concerning", "despite", "during",
+            "except", "from", "inside", "into", "near", "onto", "opposite", "outside",
+            "over", "regarding", "since", "through", "throughout", "toward", "towards",
+            "under", "underneath", "until", "unto", "upon", "with", "within", "without",
+        )
+    },
+    # Conjunctions
+    **{
+        w: "conj."
+        for w in (
+            "although", "and", "because", "but", "either", "neither", "nor",
+            "provided", "though", "unless", "whereas", "whether", "while", "whilst",
+        )
+    },
+    # Pronouns
+    **{
+        w: "pron."
+        for w in (
+            "he", "her", "hers", "herself", "him", "himself", "his", "it", "its",
+            "itself", "me", "mine", "myself", "ours", "ourselves", "she", "their",
+            "theirs", "them", "themselves", "these", "they", "this", "those", "us",
+            "we", "what", "whatever", "which", "whichever", "who", "whoever", "whom",
+            "whose", "you", "your", "yours", "yourself", "yourselves",
+        )
+    },
+    # Common adverbs not always linked derivationally in WordNet
+    **{
+        w: "adv."
+        for w in (
+            "almost", "already", "also", "always", "again", "anyway", "anywhere",
+            "elsewhere", "enough", "even", "ever", "everywhere", "furthermore",
+            "hence", "here", "however", "indeed", "instead", "later", "maybe",
+            "meanwhile", "moreover", "never", "nevertheless", "nonetheless", "now",
+            "nowhere", "often", "once", "otherwise", "perhaps", "quite", "rather",
+            "seldom", "sometimes", "somewhere", "soon", "still", "then", "there",
+            "therefore", "thus", "today", "together", "tomorrow", "too", "twice",
+            "very", "yesterday", "yet",
+        )
+    },
+}
+
+_TR_CLOSED_POS: Dict[str, str] = {
+    **{
+        w: "prep."
+        for w in (
+            "için", "gibi", "kadar", "göre", "karşı", "doğru", "rağmen", "karşın",
+            "dolayı", "ötürü", "beri", "itibaren", "başka", "dair", "üzere", "değin",
+        )
+    },
+    **{
+        w: "conj."
+        for w in (
+            "ancak", "fakat", "lakin", "ama", "çünkü", "veya", "yahut", "veyahut",
+            "oysa", "oysaki", "halbuki", "madem", "mademki", "meğer", "üstelik",
+            "ayrıca", "hatta", "yani", "demek", "dolayısıyla", "nitekim", "böylece",
+        )
+    },
+    **{
+        w: "pron."
+        for w in (
+            "ben", "sen", "biz", "siz", "onlar", "kendi", "kendisi", "biri", "birisi",
+            "herkes", "kimse", "hiçbiri", "bazısı", "hepsi", "tümü", "diğeri", "öteki",
+        )
+    },
+}
+
+_EN_NOUN_SUFFIXES = (
+    "tions", "sions", "ments", "ities", "ances", "ences", "ships", "hoods",
+    "tion", "sion", "ment", "ness", "ity", "ance", "ence", "ism", "ist", "ship", "hood",
+)
+_EN_ADJ_SUFFIXES = ("able", "ible", "ous", "ful", "less", "ive", "ical", "ary", "ory")
+_EN_VERB_SUFFIXES = ("izes", "ized", "izing", "ises", "ised", "ising", "ifies", "ified", "ifying", "ize", "ise", "ify")
+_EN_LY_NOT_ADV = {
+    "only", "early", "daily", "weekly", "monthly", "yearly", "likely", "unlikely",
+    "friendly", "lonely", "lovely", "ugly", "silly", "holy", "lively", "deadly",
+    "costly", "elderly", "timely", "orderly", "belly", "bully", "chilly", "curly",
+    "family", "fly", "italy", "jelly", "jolly", "lily", "rally", "reply", "supply",
+    "apply", "imply", "multiply", "comply", "rely", "ally", "assembly", "anomaly",
+}
 
 
 def _bundled_path(filename: str) -> str:
@@ -73,6 +162,8 @@ def _lang_file_path(lang_code: str) -> str:
 
 
 def is_language_installed(lang_code: str) -> bool:
+    if lang_code == "tr":
+        return True
     return os.path.isfile(_lang_file_path(lang_code))
 
 
@@ -151,6 +242,8 @@ def build_language_from_tab(tab_text: str, lang_code: str) -> Dict[str, List[Lis
         json.dump(families, f, ensure_ascii=False, separators=(",", ":"))
     os.replace(tmp_path, out_path)
     _DB_CACHE[lang_code] = families
+    _POS_INDEX_CACHE.pop(lang_code, None)
+    _WORD_POS_CACHE.clear()
     return families
 
 
@@ -236,6 +329,147 @@ def _inflect_en(word: str, pos: str) -> Set[str]:
     return forms
 
 
+def _tr_lower(text: str) -> str:
+    return text.replace("İ", "i").replace("I", "ı").lower()
+
+
+# Türkçe yapım ekleri: uzun ekler önce kontrol edilir (daha spesifik -> genel)
+_TR_DERIV_RULES: List[Tuple[Tuple[str, ...], str]] = [
+    # Zarf yapım ekleri -> adv.
+    (
+        (
+            "casına", "cesine", "çasına", "çesine",
+            "lıkla", "likle", "lukla", "lükle",
+            "lıca", "lice", "luca", "lüce",
+            "sızca", "sizce", "suzca", "süzce",
+            "ca", "ce", "ça", "çe",
+        ),
+        "adv.",
+    ),
+    # İsim yapım ekleri -> n.
+    (
+        (
+            "sızlık", "sizlik", "suzluk", "süzlük",
+            "lılık", "lilik", "luluk", "lülük",
+            "sallık", "sellik",
+            "lık", "lik", "luk", "lük",
+            "cılık", "cilik", "culuk", "cülük",
+            "çılık", "çilik", "çuluk", "çülük",
+            "cı", "ci", "cu", "cü",
+            "çı", "çi", "çu", "çü",
+            "daş", "deş", "taş", "teş",
+            "izm", "ist",
+        ),
+        "n.",
+    ),
+    # Sıfat yapım ekleri -> adj.
+    (
+        (
+            "sal", "sel",
+            "sız", "siz", "suz", "süz",
+            "lı", "li", "lu", "lü",
+            "msı", "msi", "msu", "msü",
+            "ımsı", "imsi", "umsu", "ümsü",
+            "cıl", "cil", "cul", "cül",
+            "çıl", "çil", "çul", "çül",
+            "ıcı", "ici", "ucu", "ücü",
+            "yıcı", "yici", "yucu", "yücü",
+            "k",  # ekonomi -> ekonomik (aşağıda özel kural ile kontrollü)
+        ),
+        "adj.",
+    ),
+    # Fiil yapım ekleri -> v.
+    (
+        (
+            "lan", "len", "laş", "leş",
+            "lat", "let", "la", "le",
+            "mak", "mek",
+        ),
+        "v.",
+    ),
+]
+
+_TR_VERB_INFL = (
+    "mak", "mek", "ıyor", "iyor", "uyor", "üyor", "yor",
+    "dı", "di", "du", "dü", "tı", "ti", "tu", "tü",
+    "mış", "miş", "muş", "müş",
+    "acak", "ecek", "yacak", "yecek",
+    "ır", "ir", "ur", "ür", "ar", "er", "r",
+    "an", "en", "yan", "yen",
+    "arak", "erek", "ıp", "ip", "up", "üp",
+    "ma", "me", "ması", "mesi", "makla", "mekle",
+)
+
+_TR_NOUN_INFL = (
+    "", "lar", "ler", "ların", "lerin", "ları", "leri",
+    "da", "de", "ta", "te", "dan", "den", "tan", "ten",
+    "ı", "i", "u", "ü", "yı", "yi", "yu", "yü",
+    "a", "e", "ya", "ye", "ın", "in", "un", "ün",
+    "la", "le", "yla", "yle", "dır", "dir", "dur", "dür",
+    "tır", "tir", "tur", "tür",
+)
+
+
+def _tr_stem_variants(stem: str) -> List[str]:
+    """Kök için ünsüz yumuşaması varyantlarını döner (kitap -> kitab, mantık -> mantığ)."""
+    variants = [stem]
+    if stem.endswith("p"):
+        variants.append(stem[:-1] + "b")
+    elif stem.endswith("ç"):
+        variants.append(stem[:-1] + "c")
+    elif stem.endswith("t"):
+        variants.append(stem[:-1] + "d")
+    elif stem.endswith("k"):
+        variants.append(stem[:-1] + "ğ")
+    return variants
+
+
+def match_turkish_derivative(search_term: str, candidate: str) -> Optional[str]:
+    """
+    Türkçe morfoloji kurallarıyla candidate kelimesinin search_term'in türevi olup
+    olmadığını kontrol eder. Türevse tür etiketini ('adj.', 'n.', 'adv.', 'v.'),
+    değilse None döner.
+    """
+    base = _tr_lower(search_term.strip())
+    cand = _tr_lower(candidate.strip())
+    if not base or not cand or " " in base or len(base) < 3 or cand == base:
+        return None
+
+    # Mastar (-mak/-mek) ile arandıysa kökü çıkar
+    stems = [base]
+    if base.endswith(("mak", "mek")) and len(base) >= 5:
+        stems.append(base[:-3])
+
+    all_stems: List[str] = []
+    for st in stems:
+        for v in _tr_stem_variants(st):
+            if v not in all_stems:
+                all_stems.append(v)
+
+    for stem in all_stems:
+        if not cand.startswith(stem) or len(cand) <= len(stem):
+            continue
+        rem = cand[len(stem) :]
+        for suffixes, pos_label in _TR_DERIV_RULES:
+            for suf in suffixes:
+                if suf == "k":
+                    # Sadece ünlüyle biten yabancı kökenli kelimelerde -k -> adj. (ekonomi -> ekonomik)
+                    if stem[-1] not in "iıuüoöae":
+                        continue
+                if not rem.startswith(suf):
+                    continue
+                tail = rem[len(suf) :]
+                if pos_label == "v.":
+                    # Fiil yapım eki + fiil çekimi (ör. hız + lan + dı, güzel + leş + iyor)
+                    if tail == "" or any(tail.startswith(vi) for vi in _TR_VERB_INFL):
+                        return pos_label
+                else:
+                    # İsim/sıfat/zarf yapım eki + kısa çekim eki (ör. bilimsel + dir, güzellik + leri)
+                    if tail in _TR_NOUN_INFL or (len(tail) <= 4 and tail.isalpha() and suf != "k"):
+                        return pos_label
+    return None
+
+
 def get_word_family(search_term: str, lang_code: str = "en") -> Dict[str, str]:
     """
     Seçilen dildeki kelime ailesi türevlerini ve tür etiketlerini döner.
@@ -273,3 +507,119 @@ def get_word_family(search_term: str, lang_code: str = "en") -> Dict[str, str]:
             if form != term and form not in result:
                 result[form] = label
     return result
+
+
+def _load_pos_index(lang_code: str) -> Dict[str, str]:
+    """Yüklü sözlükten her kelimenin temel türünü (adj./v./n./adv.) O(1) aramalık indeksler."""
+    if lang_code in _POS_INDEX_CACHE:
+        return _POS_INDEX_CACHE[lang_code]
+    db = _load_db(lang_code)
+    if not db:
+        _POS_INDEX_CACHE[lang_code] = {}
+        return {}
+    per_word: Dict[str, Set[str]] = defaultdict(set)
+    for members in db.values():
+        for member, pos in members:
+            lbl = _POS_LABELS.get(pos)
+            if lbl:
+                per_word[member].add(lbl)
+    priority = ("adj.", "adv.", "v.", "n.")
+    index: Dict[str, str] = {}
+    for w, poses in per_word.items():
+        index[w] = next((p for p in priority if p in poses), sorted(poses)[0])
+    _POS_INDEX_CACHE[lang_code] = index
+    return index
+
+
+_WORD_POS_CACHE: Dict[Tuple[str, str], Optional[str]] = {}
+
+
+def lookup_word_pos(word: str, lang_code: str = "en") -> Optional[str]:
+    """
+    Tek bir kelimenin türünü yüklü sözlükten (ve açık dilbilgisi eklerinden) bulur.
+    Dönüş: 'adj.' | 'v.' | 'n.' | 'adv.' | 'prep.' | 'conj.' | 'pron.' | None (bilinmiyorsa -> '?')
+    """
+    raw = (word or "").strip()
+    if not raw or " " in raw:
+        return None
+    term = _tr_lower(raw) if lang_code == "tr" else raw.lower()
+    if len(term) < 2 or not any(ch.isalpha() for ch in term):
+        return None
+    cache_key = (lang_code, term)
+    if cache_key in _WORD_POS_CACHE:
+        return _WORD_POS_CACHE[cache_key]
+    res = _lookup_word_pos_uncached(term, lang_code)
+    if res is None:
+        # Kesme işareti eki (student's -> student, Ali'nin -> ali)
+        for apos in ("'", "\u2019", "\u2018", "`"):
+            if apos in term:
+                stem = term.split(apos, 1)[0]
+                if len(stem) >= 2:
+                    res = _lookup_word_pos_uncached(stem, lang_code)
+                    if res is not None:
+                        break
+    if res is None:
+        # Satır sonu tire bölünmesi (app-roximate -> approximate)
+        for hyph in ("-", "\u2010", "\u2011", "\u00ad"):
+            if hyph in term:
+                joined = term.replace(hyph, "")
+                if len(joined) >= 2 and joined != term:
+                    res = _lookup_word_pos_uncached(joined, lang_code)
+                    if res is not None:
+                        break
+    if len(_WORD_POS_CACHE) > 16384:
+        _WORD_POS_CACHE.clear()
+    _WORD_POS_CACHE[cache_key] = res
+    return res
+
+
+def _lookup_word_pos_uncached(term: str, lang_code: str) -> Optional[str]:
+
+    if lang_code == "tr":
+        if term in _TR_CLOSED_POS:
+            return _TR_CLOSED_POS[term]
+        if len(term) >= 5 and term.endswith(("mak", "mek")):
+            return "v."
+        for suffixes, pos_lbl in _TR_DERIV_RULES:
+            for suf in suffixes:
+                if suf == "k" or len(suf) < 2:
+                    continue
+                if term.endswith(suf) and len(term) - len(suf) >= 3:
+                    return pos_lbl
+        return None
+
+    if lang_code == "en":
+        if term in _EN_CLOSED_POS:
+            return _EN_CLOSED_POS[term]
+        idx = _load_pos_index("en")
+        if term in idx:
+            return idx[term]
+        # Yaygın İngilizce çekimleri köke indirip sözlükten bak
+        if term.endswith("ies") and len(term) >= 5:
+            stem = term[:-3] + "y"
+            if stem in idx:
+                return idx[stem]
+        for suf in ("es", "s", "ed", "ing", "er", "est"):
+            if term.endswith(suf) and len(term) - len(suf) >= 3:
+                stem = term[: -len(suf)]
+                for cand in (stem, stem + "e", stem[:-1] if len(stem) >= 4 and stem[-1] == stem[-2] else ""):
+                    if cand and cand in idx:
+                        return "v." if suf in ("ed", "ing") and idx[cand] == "v." else idx[cand]
+                if suf == "ied" and len(term) >= 5 and (term[:-3] + "y") in idx:
+                    return idx[term[:-3] + "y"]
+        if term.endswith("ied") and len(term) >= 5 and (term[:-3] + "y") in idx:
+            return idx[term[:-3] + "y"]
+        # Açık türetim ekleri
+        if term.endswith("ly") and len(term) >= 5 and term not in _EN_LY_NOT_ADV:
+            return "adv."
+        if any(term.endswith(s) and len(term) - len(s) >= 3 for s in _EN_NOUN_SUFFIXES):
+            return "n."
+        if any(term.endswith(s) and len(term) - len(s) >= 3 for s in _EN_ADJ_SUFFIXES):
+            return "adj."
+        if any(term.endswith(s) and len(term) - len(s) >= 3 for s in _EN_VERB_SUFFIXES):
+            return "v."
+        return None
+
+    # Diğer indirilen OMW sözlükleri (fra, spa, ita, jpn vb.)
+    idx = _load_pos_index(lang_code)
+    return idx.get(term)

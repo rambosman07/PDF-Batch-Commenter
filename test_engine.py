@@ -19,9 +19,12 @@ from pdf_engine import (
     PdfEncryptedError,
     PdfReadOnlyError,
     _collect_matches_parallel,
+    apply_batch_comments_to_pdf,
     apply_comments_to_pdf,
     choose_worker_count,
     color_name_from_rgb,
+    extract_context_snippet,
+    parse_page_range,
     replace_comments_batch,
     replace_comments_in_pdf,
     preview_matches,
@@ -170,7 +173,14 @@ def run_tests() -> None:
             comment_text="Bolunmus kelime yorumu",
         )
         assert summary_hyph.added_count == 1
-        print("[OK] Satir sonu tireli kelime (al-\\ni, intro-\\nduction) testi gecti.")
+        hyph_scanned = [c for c in scan_existing_comments(out_pdf) if c.comment_text == "Bolunmus kelime yorumu"]
+        assert len(hyph_scanned) == 1 and hyph_scanned[0].word_text.lower() == "ali", hyph_scanned
+        # "ali" secilip silindiginde satir sonu "al-\ni" de silinmeli!
+        del_hyph = replace_comments_batch(
+            out_pdf, out_pdf, [{"old": "Bolunmus kelime yorumu", "new": "", "word": "ali", "delete": True}]
+        )
+        assert del_hyph.added_count == 1
+        print("[OK] Satir sonu tireli kelime (al-\\ni, intro-\\nduction) ekleme/okuma/silme testi gecti.")
 
         # 8. Kesme isareti (Ali'nin, Ali's) + Unicode NFC testi
         apos_pdf = os.path.join(tmpdir, "kesme.pdf")
@@ -414,23 +424,23 @@ def run_tests() -> None:
         # Kapaliyken sadece introduction
         t_off, _ = preview_matches(fam_pdf, "introduction", whole_word=True, include_word_family=False)
         assert t_off == 1, f"Aile kapaliyken 1 bekleniyordu, bulunan: {t_off}"
-        # Acikken introduction + introductory (adj.) + introduced (v.)
+        # Acikken introduction (isim) + introductory (sıfat) + introduced (fiil) [TR etiket]
         s_fam = apply_comments_to_pdf(
-            fam_pdf, fam_pdf, "introduction", "giris", include_word_family=True
+            fam_pdf, fam_pdf, "introduction", "giris", include_word_family=True, pos_tag_lang="tr"
         )
         assert s_fam.added_count == 3, f"3 eslesme bekleniyordu, eklenen: {s_fam.added_count}"
         fam_comments = sorted((c.word_text.lower(), c.comment_text) for c in scan_existing_comments(fam_pdf))
-        assert ("introduction", "giris") in fam_comments, fam_comments
-        assert ("introductory", "giris (adj.)") in fam_comments, fam_comments
-        assert ("introduced", "giris (v.)") in fam_comments, fam_comments
-        # crude -> crudely (adv.)
+        assert ("introduction", "giris (isim)") in fam_comments, fam_comments
+        assert ("introductory", "giris (sıfat)") in fam_comments, fam_comments
+        assert ("introduced", "giris (fiil)") in fam_comments, fam_comments
+        # crude (adjective) -> crudely (adverb) [EN etiket modu]
         s_crude = apply_comments_to_pdf(
-            fam_pdf, fam_pdf, "crude", "ham", include_word_family=True
+            fam_pdf, fam_pdf, "crude", "ham", include_word_family=True, pos_tag_lang="en"
         )
         assert s_crude.added_count == 2
         crude_comments = [(c.word_text.lower(), c.comment_text) for c in scan_existing_comments(fam_pdf)]
-        assert ("crude", "ham") in crude_comments and ("crudely", "ham (adv.)") in crude_comments, crude_comments
-        print("[OK] Kelime ailesi (adj./v./adv. etiketli) testi gecti.")
+        assert ("crude", "ham (adjective)") in crude_comments and ("crudely", "ham (adverb)") in crude_comments, crude_comments
+        print("[OK] Kelime ailesi ve tam tur etiketleri (TR isim/sıfat/fiil ve EN adjective/adverb) testi gecti.")
 
         # 20. Yorum rengi degistirme + yorum silme testi
         cd_pdf = os.path.join(tmpdir, "renk_sil.pdf")
@@ -474,6 +484,245 @@ def run_tests() -> None:
         seq_total, _ = preview_matches(src_pdf, "istanbul", case_sensitive=False, whole_word=True)
         assert par_total == seq_total == 5, f"Paralel ({par_total}) != tek islem ({seq_total})"
         print("[OK] Dinamik paralel tarama testi gecti.")
+
+        # 22. Turkce kelime ailesi (bilim -> bilimsel (adj.), bilimci (n.), hiz -> hizlica (adv.), hizlandi (v.))
+        tr_pdf = os.path.join(tmpdir, "tr_aile.pdf")
+        d = pymupdf.open()
+        p = d.new_page()
+        p.insert_font(fontname="trfont", fontfile=r"C:\Windows\Fonts\arial.ttf")
+        p.insert_text(
+            (72, 72),
+            "Bilim ve bilimsel çalışma ile bilimci yetiştirmek. Hız arttı, hızlı koştu, hızlıca geçti, hızlandı.",
+            fontname="trfont",
+            fontsize=11,
+        )
+        d.save(tr_pdf)
+        d.close()
+        s_tr1 = apply_comments_to_pdf(
+            tr_pdf, tr_pdf, "bilim", "science", include_word_family=True, word_family_lang="tr"
+        )
+        assert s_tr1.added_count == 3, f"3 bilim turevi bekleniyordu: {s_tr1}"
+        tr1_c = [(c.word_text.lower(), c.comment_text) for c in scan_existing_comments(tr_pdf)]
+        assert ("bilim", "science (?)") in tr1_c, tr1_c
+        assert ("bilimsel", "science (sıfat)") in tr1_c, tr1_c
+        assert ("bilimci", "science (isim)") in tr1_c, tr1_c
+
+        s_tr2 = apply_comments_to_pdf(
+            tr_pdf, tr_pdf, "hız", "speed", include_word_family=True, word_family_lang="tr"
+        )
+        assert s_tr2.added_count == 4, f"4 hiz turevi bekleniyordu: {s_tr2}"
+        tr2_c = [(c.word_text.strip(".,").lower(), c.comment_text) for c in scan_existing_comments(tr_pdf)]
+        assert ("hızlı", "speed (sıfat)") in tr2_c, tr2_c
+        assert ("hızlıca", "speed (zarf)") in tr2_c, tr2_c
+        assert ("hızlandı", "speed (fiil)") in tr2_c, tr2_c
+        print("[OK] Turkce kelime ailesi (sıfat/isim/zarf/fiil/(?)) testi gecti.")
+
+        # 23. Kelime ailesiyle toplu duzenleme ve silme testi
+        fe_pdf = os.path.join(tmpdir, "aile_duzenle.pdf")
+        d = pymupdf.open()
+        p = d.new_page()
+        p.insert_text((72, 72), "This introduction and introductory part introduced everything.", fontsize=11)
+        d.save(fe_pdf)
+        d.close()
+        apply_comments_to_pdf(fe_pdf, fe_pdf, "introduction", "giris", include_word_family=True)
+        assert len(scan_existing_comments(fe_pdf)) == 3
+        # introduction'i "giris bolumu" yap + kelime ailesine de uygula
+        r_fe = replace_comments_batch(
+            fe_pdf,
+            fe_pdf,
+            [
+                {
+                    "old": "giris",
+                    "new": "giris bolumu",
+                    "word": "introduction",
+                    "include_word_family": True,
+                    "word_family_lang": "en",
+                    "new_color": list(COMMENT_COLORS["Turuncu"]),
+                }
+            ],
+        )
+        assert r_fe.added_count == 3, f"3 yorum da guncellenmeliydi: {r_fe}"
+        fe_after = sorted((c.word_text.lower(), c.comment_text, color_name_from_rgb(c.color)) for c in scan_existing_comments(fe_pdf))
+        assert ("introduction", "giris bolumu (isim)", "Turuncu") in fe_after, fe_after
+        assert ("introductory", "giris bolumu (sıfat)", "Turuncu") in fe_after, fe_after
+        assert ("introduced", "giris bolumu (fiil)", "Turuncu") in fe_after, fe_after
+        # Kelime ailesiyle toplu sil
+        r_fd = replace_comments_batch(
+            fe_pdf,
+            fe_pdf,
+            [
+                {
+                    "old": "giris bolumu",
+                    "new": "",
+                    "word": "introduction",
+                    "delete": True,
+                    "include_word_family": True,
+                    "word_family_lang": "en",
+                }
+            ],
+        )
+        assert r_fd.added_count == 3 and len(scan_existing_comments(fe_pdf)) == 0
+        print("[OK] Kelime ailesiyle toplu duzenleme ve silme testi gecti.")
+
+        # 24. Tekil alt satir silme testi (sadece al-i silinsin, normal ali kalsin)
+        single_pdf = os.path.join(tmpdir, "tekil_sil.pdf")
+        d = pymupdf.open()
+        p1 = d.new_page()
+        p1.insert_text((72, 72), "Burada normal ali var.", fontsize=11)
+        p2 = d.new_page()
+        p2.insert_text((72, 72), "Burada bolunmus al-", fontsize=11)
+        p2.insert_text((72, 92), "i var.", fontsize=11)
+        d.save(single_pdf)
+        d.close()
+        apply_comments_to_pdf(single_pdf, single_pdf, "ali", "isim")
+        scanned = scan_existing_comments(single_pdf)
+        assert len(scanned) == 2
+        hyphen_occ = [c for c in scanned if c.raw_word_text.lower() == "al-i"]
+        assert len(hyphen_occ) == 1, scanned
+        # Sadece sayfa 2'deki al-i'yi sil
+        rs = replace_comments_batch(
+            single_pdf,
+            single_pdf,
+            [
+                {
+                    "old": "isim",
+                    "new": "",
+                    "word": "ali",
+                    "delete": True,
+                    "page_index": hyphen_occ[0].page_index,
+                    "rect": list(hyphen_occ[0].rect),
+                }
+            ],
+        )
+        assert rs.added_count == 1
+        rem = scan_existing_comments(single_pdf)
+        assert len(rem) == 1 and rem[0].page_number == 1 and rem[0].raw_word_text.lower() == "ali"
+        print("[OK] Tekil alt satir silme (sadece al-i silinir, ali korunur) testi gecti.")
+
+        # 25. Sayfa araligi (page_range) testi
+        assert parse_page_range("", 10) is None
+        assert parse_page_range("1-3, 5, 8-12", 10) == [0, 1, 2, 4, 7, 8, 9]
+        bad_ok = False
+        try:
+            parse_page_range("5-2", 10)
+        except ValueError:
+            bad_ok = True
+        assert bad_ok, "Gecersiz sayfa araligi ValueError firlatmaliydi"
+
+        range_pdf = os.path.join(tmpdir, "range_test.pdf")
+        d = pymupdf.open()
+        for pg in range(5):
+            p = d.new_page()
+            p.insert_text((72, 72), f"Page {pg + 1} approximate value.", fontsize=11)
+        d.save(range_pdf)
+        d.close()
+        tot_r, pp_r = preview_matches(range_pdf, "approximate", page_range="2-3, 5")
+        assert tot_r == 3 and [p for p, _ in pp_r] == [2, 3, 5], (tot_r, pp_r)
+        s_r = apply_comments_to_pdf(range_pdf, range_pdf, "approximate", "yaklasik", page_range="1, 4")
+        assert s_r.added_count == 2 and s_r.pages_affected == [1, 4], s_r
+        assert [c.page_number for c in scan_existing_comments(range_pdf)] == [1, 4]
+        print("[OK] Sayfa araligi (page_range) onizleme ve ekleme testi gecti.")
+
+        # 26. Ust satirdaki p/pp/f/g sarkmalarinin alt satirdaki kelimeye karismamasi testi
+        tight_pdf = os.path.join(tmpdir, "tight_lines.pdf")
+        d = pymupdf.open()
+        p = d.new_page()
+        p.insert_text((72, 100), "drop pp f g", fontsize=12)
+        p.insert_text((72, 111.5), "yields cylinder.", fontsize=12)
+        d.save(tight_pdf)
+        d.close()
+        apply_comments_to_pdf(tight_pdf, tight_pdf, "yield", "Saglamak", prefix_match=True)
+        apply_comments_to_pdf(tight_pdf, tight_pdf, "cylinder", "Silindir", prefix_match=True)
+        tight_comments = sorted((c.raw_word_text, c.comment_text) for c in scan_existing_comments(tight_pdf))
+        assert tight_comments == [("cylinder.", "Silindir"), ("yields", "Saglamak")], tight_comments
+        print("[OK] Ust satir sarkma filtresi (p yields -> yields, pp cylinder. -> cylinder.) testi gecti.")
+
+        # 27. Aranan kaynak kelimenin (source_term / subject) PDF'te saklanmasi ve stil degisiminde korunmasi
+        src_pdf = os.path.join(tmpdir, "source_term.pdf")
+        d = pymupdf.open()
+        p = d.new_page()
+        p.insert_text((72, 72), "The Oscillatory motion yields values.", fontsize=12)
+        d.save(src_pdf)
+        d.close()
+        apply_comments_to_pdf(src_pdf, src_pdf, "oscillat", "Salinim", prefix_match=True)
+        sc = scan_existing_comments(src_pdf)
+        assert len(sc) == 1 and sc[0].source_term == "oscillat" and sc[0].raw_word_text == "Oscillatory", sc
+        replace_comments_batch(
+            src_pdf,
+            src_pdf,
+            [{"old": "Salinim", "new": "Salinim", "word": "Oscillatory", "new_style": ANNOT_TYPE_UNDERLINE}],
+        )
+        sc2 = scan_existing_comments(src_pdf)
+        assert len(sc2) == 1 and sc2[0].annot_type.lower() == "underline" and sc2[0].source_term == "oscillat", sc2
+        print("[OK] Aranan kaynak kelime (source_term) saklama ve stil degisiminde koruma testi gecti.")
+
+        # 28. Ayni sayfada iki ayri cumlede ayni kelime -> her birinin kendi cumle baglami
+        ctx_pdf = os.path.join(tmpdir, "ctx_same_page.pdf")
+        d = pymupdf.open()
+        p = d.new_page()
+        p.insert_text((72, 90), "First experiment yields five grams.", fontsize=12)
+        p.insert_text((72, 160), "Second method gives high yield overall.", fontsize=12)
+        d.save(ctx_pdf)
+        d.close()
+        apply_comments_to_pdf(ctx_pdf, ctx_pdf, "yield", "Saglamak", prefix_match=True)
+        c_list = sorted(scan_existing_comments(ctx_pdf), key=lambda c: c.rect[1])
+        assert len(c_list) == 2, c_list
+        b1, h1, a1 = extract_context_snippet(ctx_pdf, c_list[0].page_index, c_list[0].rect, c_list[0].raw_word_text)
+        b2, h2, a2 = extract_context_snippet(ctx_pdf, c_list[1].page_index, c_list[1].rect, c_list[1].raw_word_text)
+        assert h1 == "yields" and "First" in b1 and "grams." in a1, (b1, h1, a1)
+        assert h2 == "yield" and "Second" in b2 and "overall." in a2, (b2, h2, a2)
+        print("[OK] Ayni sayfada iki ayri cumle baglami (context snippet) testi gecti.")
+
+        # 29. Excel/CSV & Anki disari aktar -> yeni PDF'e toplu ice aktar (renk ve tip korumali)
+        from vocab_io import export_vocab_anki, export_vocab_csv, parse_vocab_file, parse_vocab_text
+        csv_path = os.path.join(tmpdir, "kelimeler.csv")
+        anki_path = os.path.join(tmpdir, "kartlar.txt")
+        export_rows = [
+            {"word": "approximate", "comment": "Yaklaşık", "style": "highlight", "color_name": "Turuncu", "count": 4, "pages_txt": "1, 2"},
+            {"word": "possess", "comment": "Sahip Olmak", "style": "underline", "color_name": "Mavi", "count": 2, "pages_txt": "3"},
+        ]
+        assert export_vocab_csv(csv_path, export_rows, ui_lang="tr") == 2
+        assert export_vocab_anki(anki_path, export_rows) == 2
+        _, parsed_csv = parse_vocab_file(csv_path)
+        assert len(parsed_csv) == 2
+        assert parsed_csv[0]["word"] == "approximate" and parsed_csv[0]["color_key"] == "Turuncu" and parsed_csv[0]["style"] == "highlight"
+        assert parsed_csv[1]["word"] == "possess" and parsed_csv[1]["color_key"] == "Mavi" and parsed_csv[1]["style"] == "underline"
+        _, parsed_anki = parse_vocab_file(anki_path)
+        assert len(parsed_anki) == 2 and parsed_anki[0]["word"] == "approximate"
+        parsed_eq = parse_vocab_text("yield = Sağlamak\noscillatory -> Salınım")
+        assert len(parsed_eq) == 2 and parsed_eq[1]["comment"] == "Salınım"
+
+        # Yeni PDF'e CSV'den tek seferde toplu uygula
+        new_pdf = os.path.join(tmpdir, "next_book.pdf")
+        d = pymupdf.open()
+        p = d.new_page()
+        p.insert_text((72, 90), "This approximate value will possess energy.", fontsize=12)
+        d.save(new_pdf)
+        d.close()
+        bsum = apply_batch_comments_to_pdf(new_pdf, new_pdf, parsed_csv, use_entry_styles=True)
+        assert bsum.words_matched == 2 and bsum.added_count == 2, bsum
+        sc_new = sorted((c.source_term, c.comment_text, c.annot_type.lower(), color_name_from_rgb(c.color)) for c in scan_existing_comments(new_pdf))
+        assert sc_new == [
+            ("approximate", "Yaklaşık", "highlight", "Turuncu"),
+            ("possess", "Sahip Olmak", "underline", "Mavi"),
+        ], sc_new
+        print("[OK] Excel/CSV & Anki disari aktar -> yeni PDF'e toplu ice aktar testi gecti.")
+
+        # 30. Sozlukten tur cekme ve bilinmeyen kelimeye (?) yazma testi
+        unk_pdf = os.path.join(tmpdir, "pos_unknown.pdf")
+        d = pymupdf.open()
+        p = d.new_page()
+        p.insert_text((72, 90), "Approximately xyzfoobar between oscillatory.", fontsize=12)
+        d.save(unk_pdf)
+        d.close()
+        apply_comments_to_pdf(unk_pdf, unk_pdf, "approximately", "Yaklasik", include_word_family=True, pos_tag_lang="tr")
+        apply_comments_to_pdf(unk_pdf, unk_pdf, "xyzfoobar", "OzelTerim", include_word_family=True, pos_tag_lang="tr")
+        apply_comments_to_pdf(unk_pdf, unk_pdf, "between", "Arasinda", include_word_family=True, pos_tag_lang="en")
+        unk_c = sorted((c.word_text.lower(), c.comment_text) for c in scan_existing_comments(unk_pdf))
+        assert ("approximately", "Yaklasik (zarf)") in unk_c, unk_c
+        assert ("xyzfoobar", "OzelTerim (?)") in unk_c, unk_c
+        assert ("between", "Arasinda (preposition)") in unk_c, unk_c
+        print("[OK] Sozlukten tur cekme (zarf/preposition) ve bilinmeyene (?) yazma testi gecti.")
 
         print("\nTUM TESTLER BASARIYLA GECTI!")
 

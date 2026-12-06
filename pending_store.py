@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from pdf_engine import apply_comments_to_pdf, replace_comments_batch
+from pdf_engine import apply_batch_comments_to_pdf, apply_comments_to_pdf, replace_comments_batch
 
 RESULT_APPLIED = "applied"
 RESULT_LOCKED = "locked"
@@ -74,6 +74,26 @@ def _rebuild_from_ops(target: str, ops: List[dict]) -> str:
     """PDF bekleme sırasında değiştiyse: kayıtlı işlemleri güncel dosya üzerine yeniden uygular."""
     try:
         for op in ops:
+            if op.get("kind") == "batch_add":
+                apply_batch_comments_to_pdf(
+                    input_pdf=target,
+                    output_pdf=target,
+                    entries=op.get("entries", []),
+                    default_style=op.get("style", "highlight"),
+                    default_color_rgb=tuple(op["color"]),
+                    author=op.get("author", ""),
+                    case_sensitive=bool(op.get("case_sensitive", False)),
+                    whole_word=bool(op.get("whole_word", True)),
+                    prefix_match=bool(op.get("prefix_match", True)),
+                    include_word_family=bool(op.get("include_word_family", False)),
+                    word_family_lang=op.get("word_family_lang", "en"),
+                    pos_tag_lang=op.get("pos_tag_lang", "tr"),
+                    page_range=op.get("page_range", ""),
+                    use_entry_styles=bool(op.get("use_entry_styles", True)),
+                    skip_duplicates=True,
+                    defer_if_locked=False,
+                )
+                continue
             if op.get("kind") == "replace":
                 items = op.get("items") or [
                     {
@@ -103,6 +123,8 @@ def _rebuild_from_ops(target: str, ops: List[dict]) -> str:
                 prefix_match=bool(op.get("prefix_match", False)),
                 include_word_family=bool(op.get("include_word_family", False)),
                 word_family_lang=op.get("word_family_lang", "en"),
+                pos_tag_lang=op.get("pos_tag_lang", "tr"),
+                page_range=op.get("page_range", ""),
                 skip_duplicates=True,  # yeniden denemeye karşı güvenli (çift yorum eklemez)
                 defer_if_locked=False,
             )
@@ -134,6 +156,15 @@ def finalize_entry(target: str, entry: dict) -> str:
             return RESULT_LOCKED
         except OSError:
             return RESULT_ERROR
+
+    # PDF hâlâ açıksa (kilitliyse) boş yere yeniden açıp taramadan hemen dön
+    try:
+        with open(target, "r+b"):
+            pass
+    except PermissionError:
+        return RESULT_LOCKED
+    except OSError:
+        return RESULT_ERROR
 
     result = _rebuild_from_ops(target, entry.get("ops", []))
     if result == RESULT_APPLIED:

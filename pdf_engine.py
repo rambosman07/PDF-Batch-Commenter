@@ -1,5 +1,5 @@
 """
-PDF Toplu Yorum Motoru (Adobe Acrobat uyumlu yerli PDF anotasyonları üretir).
+PDF Toplu Yorum Motoru (standart PDF anotasyonları üretir ve düzenler).
 """
 
 from __future__ import annotations
@@ -11,11 +11,12 @@ import unicodedata
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 import pymupdf
 
-from word_families import get_word_family
+from i18n import ALL_POS_EQUIVALENTS, localize_pos
+from word_families import get_word_family, lookup_word_pos, match_turkish_derivative
 
 
 # Renk paleti (RGB 0..1)
@@ -34,6 +35,54 @@ ANNOT_TYPE_STICKY_NOTE = "text"
 
 # Kenar noktalama işaretleri (kelime eşleştirme için)
 _PUNCT_STRIP_RE = re.compile(r"^[\W_]+|[\W_]+$", re.UNICODE)
+_ALL_POS_TAG_STRINGS = sorted(
+    {tg for vals in ALL_POS_EQUIVALENTS.values() for tg in vals},
+    key=len,
+    reverse=True,
+)
+_POS_TAG_END_RE = re.compile(
+    r"\s*\((" + "|".join(re.escape(s) for s in _ALL_POS_TAG_STRINGS) + r")\)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _format_comment_with_pos(comment_text: str, pos_label: Optional[str], pos_tag_lang: str) -> str:
+    """Yorumun sonuna sözlükten gelen kelime türünü ekler: ör. 'Yaklaşık (zarf)' veya 'Terim (?)'."""
+    base = (comment_text or "").strip()
+    if not base or _POS_TAG_END_RE.search(base):
+        return base
+    tag = localize_pos(pos_label or "?", pos_tag_lang)
+    return f"{base} ({tag})"
+
+
+def _pos_for_rects(
+    page: pymupdf.Page,
+    rects: List[pymupdf.Rect],
+    search_term: str,
+    word_family_lang: str,
+) -> str:
+    """Eşleşen dikdörtgenlerin altındaki gerçek kelimenin türünü yüklü sözlükten bulur (yoksa '?')."""
+    parts: List[str] = []
+    for r in rects:
+        piece = _extract_text_in_rect(page, r)
+        if piece:
+            parts.append(piece)
+    merged: List[str] = []
+    for p in parts:
+        if merged and len(merged[-1]) >= 2 and merged[-1].endswith(_HYPHEN_CHARS):
+            merged[-1] = merged[-1][:-1] + p
+        else:
+            merged.append(p)
+    raw = " ".join(merged).strip()
+    cleaned = _strip_punct(raw) or raw
+    stem = _apostrophe_stem(cleaned)
+    for cand in (cleaned, stem, _strip_punct(search_term) or search_term.strip()):
+        if not cand or " " in cand:
+            continue
+        pos = lookup_word_pos(cand, word_family_lang)
+        if pos:
+            return pos
+    return "?"
 
 
 def tr_lower(text: str) -> str:
@@ -65,8 +114,7 @@ def _open_pdf(path: str) -> pymupdf.Document:
     if doc.needs_pass:
         doc.close()
         raise PdfEncryptedError(
-            "Bu PDF parola ile korunuyor. Önce parolayı kaldırıp (Acrobat: Dosya > Özellikler > "
-            "Güvenlik) tekrar deneyin."
+            "Bu PDF parola ile korunuyor. Önce parolayı kaldırıp tekrar deneyin."
         )
     return doc
 
@@ -75,6 +123,43 @@ _APOSTROPHES = ("'", "\u2019", "\u2018", "`")
 
 # 'Ekli/çoğul hallerini de dahil et' seçeneğinde, aranan kelimenin sonuna gelebilecek en fazla harf sayısı
 MAX_SUFFIX_LEN = 6
+
+_PAGE_SINGLE_RE = re.compile(r"^\d+$")
+_PAGE_RANGE_RE = re.compile(r"^(\d+)\s*[-–]\s*(\d+)$")
+
+
+def parse_page_range(spec: str, num_pages: int) -> Optional[List[int]]:
+    """
+    Kullanıcının girdiği sayfa aralığını (1-tabanlı, ör. '1-50' veya '1-5, 10, 15-20')
+    sıralı 0-tabanlı sayfa indeks listesine çevirir.
+    Boş metin için None döner (tüm sayfalar).
+    """
+    cleaned = (spec or "").strip()
+    if not cleaned:
+        return None
+    pages: set[int] = set()
+    for raw_part in re.split(r"[,;]+", cleaned):
+        part = raw_part.strip()
+        if not part:
+            continue
+        if _PAGE_SINGLE_RE.match(part):
+            p = int(part)
+            if p < 1:
+                raise ValueError(f"Geçersiz sayfa numarası: '{part}'")
+            if p <= num_pages:
+                pages.add(p - 1)
+            continue
+        m = _PAGE_RANGE_RE.match(part)
+        if m:
+            a, b = int(m.group(1)), int(m.group(2))
+            if a < 1 or b < 1 or b < a:
+                raise ValueError(f"Geçersiz sayfa aralığı: '{part}'")
+            upper = min(b, num_pages)
+            for p in range(a, upper + 1):
+                pages.add(p - 1)
+            continue
+        raise ValueError(f"Geçersiz sayfa aralığı: '{part}'")
+    return sorted(pages)
 
 
 def _apostrophe_stem(word: str) -> Optional[str]:
@@ -101,6 +186,9 @@ class ExistingComment:
     author: str
     annot_type: str
     color: Optional[Tuple[float, float, float]] = None
+    raw_word_text: str = ""
+    rect: Optional[Tuple[float, float, float, float]] = None
+    source_term: str = ""
 
     def display_label(self) -> str:
         word_preview = self.word_text if self.word_text else "(metin yok)"
@@ -127,10 +215,159 @@ class ProcessSummary:
     skipped_duplicates: int
     pages_affected: List[int]  # 1-tabanlı sayfa numaraları
     pending_tmp_path: Optional[str] = None  # Dosya açık/kilitliyse bekleyen geçici PDF yolu
+    words_matched: int = 0
+    total_words: int = 0
 
 
-def _extract_annot_target_text(page: pymupdf.Page, annot: pymupdf.Annot) -> str:
-    """Bir anotasyonun (özellikle vurgu/altı çizili) altındaki metni çıkarır."""
+def _extract_text_in_rect(page: pymupdf.Page, rect: pymupdf.Rect) -> str:
+    """
+    Belirli bir quad/dikdörtgen içindeki gerçek metni çıkarır.
+    Üst satırdan sarkan harf kuyruklarını (p, pp, f, g, j, y, q) veya
+    alt satırdan taşan harf uçlarını dikey örtüşme filtresiyle eler.
+    """
+    try:
+        raw = page.get_text("rawdict", clip=rect)
+    except Exception:
+        return page.get_text("text", clip=rect).strip()
+
+    lines_out: List[str] = []
+    for block in raw.get("blocks", []):
+        if block.get("type") != 0:
+            continue
+        for line in block.get("lines", []):
+            buf: List[str] = []
+            prev_x1: Optional[float] = None
+            for span in line.get("spans", []):
+                for ch in span.get("chars", []):
+                    c = ch.get("c", "")
+                    bbox = ch.get("bbox")
+                    if not c or not bbox or len(bbox) != 4:
+                        continue
+                    cx0, cy0, cx1, cy1 = bbox
+                    ch_h = max(1e-3, cy1 - cy0)
+                    ch_w = max(1e-3, cx1 - cx0)
+                    cy = (cy0 + cy1) * 0.5
+                    ov_y = min(cy1, rect.y1) - max(cy0, rect.y0)
+                    # Karakterin dikey merkezi kutunun içinde ve yüksekliğinin en az %55'i örtüşmeli
+                    if not (rect.y0 <= cy <= rect.y1) or (ov_y / ch_h) < 0.55:
+                        continue
+                    ov_x = min(cx1, rect.x1) - max(cx0, rect.x0)
+                    if c.isspace():
+                        if ov_x <= 0:
+                            continue
+                    else:
+                        if ov_x <= 0 or (ov_x / ch_w) < 0.40:
+                            continue
+                    if (
+                        prev_x1 is not None
+                        and not c.isspace()
+                        and buf
+                        and not buf[-1].isspace()
+                        and (cx0 - prev_x1) > max(1.5, ch_h * 0.18)
+                    ):
+                        buf.append(" ")
+                    buf.append(c)
+                    prev_x1 = cx1
+            line_str = "".join(buf).strip()
+            if line_str:
+                lines_out.append(line_str)
+
+    if lines_out:
+        return " ".join(lines_out).strip()
+    return page.get_text("text", clip=rect).strip()
+
+
+def _build_page_lines(
+    page: pymupdf.Page,
+    clip: Optional[pymupdf.Rect] = None,
+) -> List[Tuple[float, float, float, float, List[Tuple[float, float, float, float, str]]]]:
+    """
+    Sayfadaki metin karakterlerini satır bazında tek seferde çıkarıp önbellekler.
+    Aynı sayfada birden fazla anotasyon varken her anotasyon için tekrar rawdict
+    çağırmak yerine sayfa başına 1 kez çağrılır (5x-10x hızlanma).
+    """
+    try:
+        raw = page.get_text("rawdict", clip=clip) if clip is not None else page.get_text("rawdict")
+    except Exception:
+        return []
+    lines: List[Tuple[float, float, float, float, List[Tuple[float, float, float, float, str]]]] = []
+    for block in raw.get("blocks", ()):
+        if block.get("type") != 0:
+            continue
+        for line in block.get("lines", ()):
+            lb = line.get("bbox")
+            if not lb or len(lb) != 4:
+                continue
+            chars: List[Tuple[float, float, float, float, str]] = []
+            for span in line.get("spans", ()):
+                for ch in span.get("chars", ()):
+                    c = ch.get("c", "")
+                    b = ch.get("bbox")
+                    if c and b and len(b) == 4:
+                        chars.append((b[0], b[1], b[2], b[3], c))
+            if chars:
+                lines.append((lb[0], lb[1], lb[2], lb[3], chars))
+    return lines
+
+
+def _extract_text_from_lines(
+    lines: List[Tuple[float, float, float, float, List[Tuple[float, float, float, float, str]]]],
+    rect: pymupdf.Rect,
+) -> str:
+    """Önceden çıkarılmış satır karakter listesinden dikdörtgen içindeki gerçek metni süzer."""
+    rx0, ry0, rx1, ry1 = rect.x0, rect.y0, rect.x1, rect.y1
+    lines_out: List[str] = []
+    for lx0, ly0, lx1, ly1, chars in lines:
+        if ly1 < ry0 or ly0 > ry1 or lx1 < rx0 or lx0 > rx1:
+            continue
+        buf: List[str] = []
+        prev_x1: Optional[float] = None
+        for cx0, cy0, cx1, cy1, c in chars:
+            if cx1 <= rx0 or cx0 >= rx1 or cy1 <= ry0 or cy0 >= ry1:
+                continue
+            ch_h = cy1 - cy0
+            if ch_h < 1e-3:
+                ch_h = 1e-3
+            cy = (cy0 + cy1) * 0.5
+            ov_y = (cy1 if cy1 < ry1 else ry1) - (cy0 if cy0 > ry0 else ry0)
+            if not (ry0 <= cy <= ry1) or (ov_y / ch_h) < 0.55:
+                continue
+            ov_x = (cx1 if cx1 < rx1 else rx1) - (cx0 if cx0 > rx0 else rx0)
+            if c.isspace():
+                if ov_x <= 0:
+                    continue
+            else:
+                ch_w = cx1 - cx0
+                if ch_w < 1e-3:
+                    ch_w = 1e-3
+                if ov_x <= 0 or (ov_x / ch_w) < 0.40:
+                    continue
+            if (
+                prev_x1 is not None
+                and not c.isspace()
+                and buf
+                and not buf[-1].isspace()
+                and (cx0 - prev_x1) > max(1.5, ch_h * 0.18)
+            ):
+                buf.append(" ")
+            buf.append(c)
+            prev_x1 = cx1
+        if buf:
+            line_str = "".join(buf).strip()
+            if line_str:
+                lines_out.append(line_str)
+    return " ".join(lines_out).strip()
+
+
+def _extract_annot_target_texts(
+    page: pymupdf.Page,
+    annot: pymupdf.Annot,
+    page_lines: Optional[List[Tuple[float, float, float, float, List[Tuple[float, float, float, float, str]]]]] = None,
+) -> Tuple[str, str]:
+    """
+    Bir anotasyonun altındaki metni tek geçişte hem tire birleştirilmiş (word_text)
+    hem ham (raw_word_text) biçimde döner.
+    """
     annot_type_code = annot.type[0]
     # 8: Highlight, 9: Underline, 10: Squiggly, 11: StrikeOut
     if annot_type_code in (8, 9, 10, 11):
@@ -139,12 +376,30 @@ def _extract_annot_target_text(page: pymupdf.Page, annot: pymupdf.Annot) -> str:
             parts: List[str] = []
             for i in range(0, len(vertices) - 3, 4):
                 quad = pymupdf.Quad(vertices[i : i + 4])
-                piece = page.get_text("text", clip=quad.rect).strip()
+                if page_lines is not None:
+                    piece = _extract_text_from_lines(page_lines, quad.rect)
+                    if not piece:
+                        piece = _extract_text_in_rect(page, quad.rect)
+                else:
+                    piece = _extract_text_in_rect(page, quad.rect)
                 if piece:
                     parts.append(piece)
             if parts:
-                return " ".join(parts).strip()
-        return page.get_text("text", clip=annot.rect).strip()
+                merged_clean: List[str] = []
+                merged_raw: List[str] = []
+                for p in parts:
+                    if merged_clean and len(merged_clean[-1]) >= 2 and merged_clean[-1].endswith(_HYPHEN_CHARS):
+                        merged_clean[-1] = merged_clean[-1][:-1] + p
+                        merged_raw[-1] = merged_raw[-1] + p
+                    else:
+                        merged_clean.append(p)
+                        merged_raw.append(p)
+                return " ".join(merged_clean).strip(), " ".join(merged_raw).strip()
+        if page_lines is not None:
+            fallback = _extract_text_from_lines(page_lines, annot.rect) or _extract_text_in_rect(page, annot.rect)
+        else:
+            fallback = _extract_text_in_rect(page, annot.rect)
+        return fallback, fallback
 
     # 0: Text (Sticky Note) — ikonun hemen yanındaki metni tahmin etmeye çalış
     if annot_type_code == 0:
@@ -155,50 +410,136 @@ def _extract_annot_target_text(page: pymupdf.Page, annot: pymupdf.Annot) -> str:
             annot.rect.y1 + 6,
         )
         text = page.get_text("text", clip=expanded).strip()
-        # İlk anlamlı kelimeyi al
         if text:
-            first_line = text.splitlines()[0].strip()
-            return first_line[:60]
-    return ""
+            first_line = text.splitlines()[0].strip()[:60]
+            return first_line, first_line
+    return "", ""
 
 
-def scan_existing_comments(pdf_path: str) -> List[ExistingComment]:
-    """PDF dosyasındaki tüm mevcut yorumları (içeriği olan anotasyonları) tarar."""
-    results: List[ExistingComment] = []
-    doc = pymupdf.open(pdf_path)
+def _extract_annot_target_text(
+    page: pymupdf.Page,
+    annot: pymupdf.Annot,
+    keep_hyphen: bool = False,
+    page_lines: Optional[List[Tuple[float, float, float, float, List[Tuple[float, float, float, float, str]]]]] = None,
+) -> str:
+    """Bir anotasyonun (özellikle vurgu/altı çizili) altındaki metni çıkarır."""
+    clean, raw = _extract_annot_target_texts(page, annot, page_lines=page_lines)
+    return raw if keep_hyphen else clean
+
+
+_GENERIC_SUBJECTS = {
+    "highlight",
+    "underline",
+    "text",
+    "sticky note",
+    "comment",
+    "note",
+    "squiggly",
+    "strikeout",
+    "strike-out",
+    "freetext",
+    "free text",
+    "typewriter",
+    "vurgu",
+    "vurgulu",
+    "altı çizili",
+    "yapışkan not",
+    "not",
+}
+
+
+def get_pdf_page_count(pdf_path: str) -> int:
+    """PDF dosyasının toplam sayfa sayısını hızlıca (~1 ms) döner."""
+    doc = _open_pdf(pdf_path)
     try:
-        for page_idx in range(len(doc)):
-            page = doc[page_idx]
-            annots = page.annots()
-            if not annots:
-                continue
-            for annot in annots:
-                info = annot.info or {}
-                content = (info.get("content") or "").strip()
-                if not content:
-                    continue
-                author = (info.get("title") or "").strip()
-                word_text = _extract_annot_target_text(page, annot)
-                type_name = annot.type[1] if annot.type else "Highlight"
-                colors = annot.colors or {}
-                stroke = colors.get("stroke")
-                rgb: Optional[Tuple[float, float, float]] = None
-                if stroke and len(stroke) == 3:
-                    rgb = (float(stroke[0]), float(stroke[1]), float(stroke[2]))
-
-                results.append(
-                    ExistingComment(
-                        page_index=page_idx,
-                        page_number=page_idx + 1,
-                        word_text=word_text,
-                        comment_text=content,
-                        author=author,
-                        annot_type=type_name,
-                        color=rgb,
-                    )
-                )
+        return len(doc)
     finally:
         doc.close()
+
+
+def scan_existing_comments(
+    pdf_path: str,
+    progress_cb: Optional[Callable[[int], None]] = None,
+    pages: Optional[Iterable[int]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> List[ExistingComment]:
+    """
+    PDF dosyasındaki tüm (veya yalnızca belirtilen 0-tabanlı sayfalardaki) mevcut yorumları tarar.
+    Çok anotasyonlu sayfalarda metin katmanını sayfa başına yalnızca 1 kez çıkarır.
+    """
+    results: List[ExistingComment] = []
+    doc = _open_pdf(pdf_path)
+    try:
+        doc_len = len(doc)
+        if pages is not None:
+            page_indices = sorted({p for p in pages if 0 <= p < doc_len})
+        else:
+            page_indices = list(range(doc_len))
+        total_to_scan = max(1, len(page_indices))
+        step_mod = max(1, total_to_scan // 25)
+        if progress_cb:
+            progress_cb(5)
+
+        for loop_i, page_idx in enumerate(page_indices):
+            if cancel_check and cancel_check():
+                return results
+            page = doc[page_idx]
+            if page.first_annot is not None:
+                # Önce yalnızca içeriği dolu anotasyonları topla
+                valid_annots = []
+                markup_rects: List[pymupdf.Rect] = []
+                for annot in page.annots() or ():
+                    info = annot.info or {}
+                    content = (info.get("content") or "").strip()
+                    if not content:
+                        continue
+                    valid_annots.append((annot, info, content))
+                    if annot.type and annot.type[0] in (8, 9, 10, 11):
+                        markup_rects.append(annot.rect)
+
+                if valid_annots:
+                    page_lines = None
+                    if len(markup_rects) >= 2:
+                        union = pymupdf.Rect(markup_rects[0])
+                        for mr in markup_rects[1:]:
+                            union.include_rect(mr)
+                        clip_r = pymupdf.Rect(union.x0 - 2, union.y0 - 2, union.x1 + 2, union.y1 + 2)
+                        page_lines = _build_page_lines(page, clip=clip_r)
+
+                    for annot, info, content in valid_annots:
+                        author = (info.get("title") or "").strip()
+                        raw_subj = (info.get("subject") or "").strip()
+                        source_term = raw_subj if (raw_subj and raw_subj.lower() not in _GENERIC_SUBJECTS) else ""
+                        word_text, raw_word_text = _extract_annot_target_texts(page, annot, page_lines=page_lines)
+                        type_name = annot.type[1] if annot.type else "Highlight"
+                        colors = annot.colors or {}
+                        stroke = colors.get("stroke")
+                        rgb: Optional[Tuple[float, float, float]] = None
+                        if stroke and len(stroke) == 3:
+                            rgb = (float(stroke[0]), float(stroke[1]), float(stroke[2]))
+                        ar = annot.rect
+                        rect_tuple = (float(ar.x0), float(ar.y0), float(ar.x1), float(ar.y1))
+
+                        results.append(
+                            ExistingComment(
+                                page_index=page_idx,
+                                page_number=page_idx + 1,
+                                word_text=word_text,
+                                comment_text=content,
+                                author=author,
+                                annot_type=type_name,
+                                color=rgb,
+                                raw_word_text=raw_word_text,
+                                rect=rect_tuple,
+                                source_term=source_term,
+                            )
+                        )
+            if progress_cb and (loop_i % step_mod == 0 or loop_i == len(page_indices) - 1):
+                progress_cb(int(((loop_i + 1) / total_to_scan) * 100))
+    finally:
+        doc.close()
+    if progress_cb:
+        progress_cb(100)
     return results
 
 
@@ -273,12 +614,46 @@ def _word_matches_token(cand: str, target: str, case_sensitive: bool, prefix_mat
     return False
 
 
+# Sayfa kelime önbelleği: (abs_path, mtime, size) -> {page_idx: logical_words}
+# Aynı PDF üzerinde Önizle -> Ekle veya art arda aramalarda 5-10x hızlanma sağlar.
+_WORD_CACHE_KEY: Optional[Tuple[str, float, int]] = None
+_WORD_CACHE_PAGES: Dict[int, List[Tuple[List[str], List[pymupdf.Rect]]]] = {}
+
+
+def _get_pdf_sig(pdf_path: str) -> Optional[Tuple[str, float, int]]:
+    try:
+        st = os.stat(pdf_path)
+        return (os.path.abspath(pdf_path), st.st_mtime, st.st_size)
+    except OSError:
+        return None
+
+
+def _get_logical_words_cached(
+    page: pymupdf.Page,
+    pdf_sig: Optional[Tuple[str, float, int]] = None,
+) -> List[Tuple[List[str], List[pymupdf.Rect]]]:
+    global _WORD_CACHE_KEY, _WORD_CACHE_PAGES
+    if pdf_sig is None:
+        return _build_logical_words(page.get_text("words"))
+    if _WORD_CACHE_KEY != pdf_sig:
+        _WORD_CACHE_KEY = pdf_sig
+        _WORD_CACHE_PAGES = {}
+    pno = page.number
+    cached = _WORD_CACHE_PAGES.get(pno)
+    if cached is not None:
+        return cached
+    built = _build_logical_words(page.get_text("words"))
+    _WORD_CACHE_PAGES[pno] = built
+    return built
+
+
 def _find_matches_on_page(
     page: pymupdf.Page,
     search_term: str,
     case_sensitive: bool = False,
     whole_word: bool = True,
     prefix_match: bool = False,
+    pdf_sig: Optional[Tuple[str, float, int]] = None,
 ) -> List[List[pymupdf.Rect]]:
     """
     Sayfadaki tüm eşleşmeleri döner.
@@ -293,7 +668,7 @@ def _find_matches_on_page(
         raw_tokens = cleaned_term.split()
         target_tokens = [_strip_punct(t) or t for t in raw_tokens]
 
-        logical_words = _build_logical_words(page.get_text("words"))
+        logical_words = _get_logical_words_cached(page, pdf_sig)
         n_target = len(target_tokens)
         matches: List[List[pymupdf.Rect]] = []
         i = 0
@@ -357,7 +732,7 @@ def _find_matches_on_page(
 
     # Satır sonunda tireyle bölünmüş tek kelimelerin içinde alt dize geçiyorsa onları da ekle
     if " " not in cleaned_term:
-        logical_words = _build_logical_words(page.get_text("words"))
+        logical_words = _get_logical_words_cached(page, pdf_sig)
         target_l = cleaned_term if case_sensitive else cleaned_term.lower()
         target_tr = cleaned_term if case_sensitive else tr_lower(cleaned_term)
         for candidates, rects in logical_words:
@@ -384,16 +759,20 @@ def _find_family_matches_on_page(
     page: pymupdf.Page,
     family_map: Dict[str, str],
     existing_matches: List[List[pymupdf.Rect]],
+    search_term: str = "",
+    word_family_lang: str = "en",
+    pdf_sig: Optional[Tuple[str, float, int]] = None,
 ) -> List[Tuple[List[pymupdf.Rect], str, str]]:
     """
-    Sayfada kelime ailesi türevlerini arar.
+    Sayfada kelime ailesi türevlerini arar (WordNet sözlüğü veya Türkçe yapım ekleri).
     Dönüş: [(rects, pos_label, eslesen_kelime_kucuk), ...]
     """
-    if not family_map:
+    is_tr = word_family_lang == "tr" and bool(search_term.strip())
+    if not family_map and not is_tr:
         return []
 
     existing_rects = [r for grp in existing_matches for r in grp]
-    logical_words = _build_logical_words(page.get_text("words"))
+    logical_words = _get_logical_words_cached(page, pdf_sig)
     results: List[Tuple[List[pymupdf.Rect], str, str]] = []
 
     for candidates, rects in logical_words:
@@ -407,11 +786,19 @@ def _find_family_matches_on_page(
             if stem:
                 probes.append(stem)
             for p in probes:
-                key = _nfc(_strip_punct(p) or p).lower()
-                if key in family_map:
-                    matched_form = key
-                    matched_pos = family_map[key]
-                    break
+                cleaned_p = _nfc(_strip_punct(p) or p)
+                if is_tr:
+                    pos = match_turkish_derivative(search_term, cleaned_p)
+                    if pos:
+                        matched_form = tr_lower(cleaned_p)
+                        matched_pos = pos
+                        break
+                else:
+                    key = cleaned_p.lower()
+                    if key in family_map:
+                        matched_form = key
+                        matched_pos = family_map[key]
+                        break
             if matched_pos:
                 break
         if matched_pos and matched_form:
@@ -429,6 +816,7 @@ def preview_matches(
     prefix_match: bool = False,
     include_word_family: bool = False,
     word_family_lang: str = "en",
+    page_range: str = "",
 ) -> Tuple[int, List[Tuple[int, int]]]:
     """
     PDF üzerinde eşleşmeleri önizler.
@@ -442,6 +830,7 @@ def preview_matches(
         prefix_match=prefix_match,
         include_word_family=include_word_family,
         word_family_lang=word_family_lang,
+        page_range=page_range,
     )
     return total, per_page
 
@@ -460,24 +849,25 @@ def choose_worker_count(num_pages: int) -> int:
 
 def _scan_page_range_worker(args: tuple) -> List[Tuple[int, List[Tuple[float, float, float, float]], Optional[str], Optional[str]]]:
     """
-    Paralel işlem işçisi: belirtilen sayfa aralığını salt-okunur tarar ve
+    Paralel işlem işçisi: belirtilen sayfa indekslerini salt-okunur tarar ve
     sadece saf (picklable) koordinat demetlerini döner.
     Dönüş: [(page_idx, [(x0,y0,x1,y1), ...], pos_label_or_None, form_or_None), ...]
     """
     (
         pdf_path,
-        start_page,
-        end_page,
+        page_indices,
         search_term,
         case_sensitive,
         whole_word,
         prefix_match,
         family_map,
+        include_word_family,
+        word_family_lang,
     ) = args
     doc = pymupdf.open(pdf_path)
     out: List[Tuple[int, List[Tuple[float, float, float, float]], Optional[str], Optional[str]]] = []
     try:
-        for page_idx in range(start_page, end_page):
+        for page_idx in page_indices:
             page = doc[page_idx]
             matches = _find_matches_on_page(
                 page,
@@ -487,9 +877,16 @@ def _scan_page_range_worker(args: tuple) -> List[Tuple[int, List[Tuple[float, fl
                 prefix_match=prefix_match,
             )
             for rects in matches:
-                out.append((page_idx, [(r.x0, r.y0, r.x1, r.y1) for r in rects], None, None))
-            if family_map:
-                fam_matches = _find_family_matches_on_page(page, family_map, matches)
+                p_lbl = (
+                    _pos_for_rects(page, rects, search_term, word_family_lang)
+                    if include_word_family
+                    else None
+                )
+                out.append((page_idx, [(r.x0, r.y0, r.x1, r.y1) for r in rects], p_lbl, None))
+            if include_word_family:
+                fam_matches = _find_family_matches_on_page(
+                    page, family_map, matches, search_term, word_family_lang
+                )
                 for rects, pos_label, form in fam_matches:
                     out.append(
                         (page_idx, [(r.x0, r.y0, r.x1, r.y1) for r in rects], pos_label, form)
@@ -508,27 +905,35 @@ def _collect_matches_parallel(
     prefix_match: bool,
     family_map: Dict[str, str],
     workers: Optional[int] = None,
+    include_word_family: bool = False,
+    word_family_lang: str = "en",
+    page_indices: Optional[List[int]] = None,
 ) -> Dict[int, List[Tuple[List[pymupdf.Rect], Optional[str], Optional[str]]]]:
     """
     Sayfa sayısına göre PDF'i dinamik olarak 2/4/6 parçaya bölüp paralel tarar.
     Dönüş: {page_idx: [(rects, pos_label_or_None, form_or_None), ...]}
     """
-    n_workers = workers if workers is not None else choose_worker_count(num_pages)
-    n_workers = max(1, min(n_workers, num_pages))
-    chunk = (num_pages + n_workers - 1) // n_workers
+    all_pages = page_indices if page_indices is not None else list(range(num_pages))
+    total_to_scan = len(all_pages)
+    if total_to_scan == 0:
+        return {}
+    n_workers = workers if workers is not None else choose_worker_count(total_to_scan)
+    n_workers = max(1, min(n_workers, total_to_scan))
+    chunk = (total_to_scan + n_workers - 1) // n_workers
     tasks = []
-    for start in range(0, num_pages, chunk):
-        end = min(start + chunk, num_pages)
+    for start in range(0, total_to_scan, chunk):
+        slice_pages = all_pages[start : start + chunk]
         tasks.append(
             (
                 pdf_path,
-                start,
-                end,
+                slice_pages,
                 search_term,
                 case_sensitive,
                 whole_word,
                 prefix_match,
                 family_map,
+                include_word_family,
+                word_family_lang,
             )
         )
 
@@ -549,6 +954,8 @@ def preview_matches_with_family(
     prefix_match: bool = False,
     include_word_family: bool = False,
     word_family_lang: str = "en",
+    page_range: str = "",
+    progress_cb: Optional[Callable[[int], None]] = None,
 ) -> Tuple[int, List[Tuple[int, int]], Dict[str, Tuple[str, int]]]:
     """
     PDF üzerinde eşleşmeleri ve varsa bulunan kelime ailesi türevlerini önizler.
@@ -557,12 +964,25 @@ def preview_matches_with_family(
     """
     doc = _open_pdf(pdf_path)
     num_pages = len(doc)
+    try:
+        target_pages = parse_page_range(page_range, num_pages)
+    except Exception:
+        doc.close()
+        raise
+    scan_pages = target_pages if target_pages is not None else list(range(num_pages))
     family_map = get_word_family(search_term, word_family_lang) if include_word_family else {}
     total = 0
     per_page: List[Tuple[int, int]] = []
     family_hits: Dict[str, Tuple[str, int]] = {}
+    if not scan_pages:
+        doc.close()
+        if progress_cb:
+            progress_cb(100)
+        return total, per_page, family_hits
+    if progress_cb:
+        progress_cb(5)
 
-    if choose_worker_count(num_pages) > 1:
+    if choose_worker_count(len(scan_pages)) > 1:
         doc.close()
         try:
             by_page = _collect_matches_parallel(
@@ -573,6 +993,9 @@ def preview_matches_with_family(
                 whole_word,
                 prefix_match,
                 family_map,
+                include_word_family=include_word_family,
+                word_family_lang=word_family_lang,
+                page_indices=scan_pages,
             )
             for page_idx in sorted(by_page):
                 items = by_page[page_idx]
@@ -582,13 +1005,18 @@ def preview_matches_with_family(
                         family_hits[form] = (pos_label, (prev[1] if prev else 0) + 1)
                 total += len(items)
                 per_page.append((page_idx + 1, len(items)))
+            if progress_cb:
+                progress_cb(100)
             return total, per_page, family_hits
         except Exception:
             # Paralel süreç başlatılamazsa tek işlemle güvenle devam et
             doc = _open_pdf(pdf_path)
 
     try:
-        for page_idx in range(num_pages):
+        pdf_sig = _get_pdf_sig(pdf_path)
+        total_scan = max(1, len(scan_pages))
+        step = max(1, total_scan // 25)
+        for pos, page_idx in enumerate(scan_pages):
             page = doc[page_idx]
             matches = _find_matches_on_page(
                 page,
@@ -596,10 +1024,13 @@ def preview_matches_with_family(
                 case_sensitive=case_sensitive,
                 whole_word=whole_word,
                 prefix_match=prefix_match,
+                pdf_sig=pdf_sig,
             )
             fam_matches = (
-                _find_family_matches_on_page(page, family_map, matches)
-                if family_map
+                _find_family_matches_on_page(
+                    page, family_map, matches, search_term, word_family_lang, pdf_sig=pdf_sig
+                )
+                if include_word_family
                 else []
             )
             for _rects, pos_label, form in fam_matches:
@@ -610,6 +1041,8 @@ def preview_matches_with_family(
             if count:
                 total += count
                 per_page.append((page_idx + 1, count))
+            if progress_cb and (pos % step == 0 or pos == total_scan - 1):
+                progress_cb(int(((pos + 1) / total_scan) * 100))
     finally:
         doc.close()
     return total, per_page, family_hits
@@ -668,9 +1101,12 @@ def apply_comments_to_pdf(
     prefix_match: bool = False,
     include_word_family: bool = False,
     word_family_lang: str = "en",
+    pos_tag_lang: str = "tr",
+    page_range: str = "",
+    progress_cb: Optional[Callable[[int], None]] = None,
 ) -> ProcessSummary:
     """
-    Aranan kelime/ifadenin geçtiği her yere Adobe Acrobat / ONLYOFFICE uyumlu PDF yorumu ekler.
+    Aranan kelime/ifadenin geçtiği her yere PDF yorumu ekler.
     Hedef dosya o sırada başka bir programda açıksa (kilitliyse) ve defer_if_locked=True ise,
     programı kapatmadan veya hata vermeden güncellenmiş PDF'i geçici dosyada hazır tutar
     (summary.pending_tmp_path).
@@ -682,6 +1118,17 @@ def apply_comments_to_pdf(
         )
     doc = _open_pdf(input_pdf)
     num_pages = len(doc)
+    try:
+        target_pages = parse_page_range(page_range, num_pages)
+    except Exception:
+        doc.close()
+        raise
+    scan_pages = target_pages if target_pages is not None else list(range(num_pages))
+    if not scan_pages:
+        doc.close()
+        if progress_cb:
+            progress_cb(100)
+        return ProcessSummary(0, 0, 0, [], None)
     family_map = get_word_family(search_term, word_family_lang) if include_word_family else {}
     total_matches = 0
     added_count = 0
@@ -689,9 +1136,11 @@ def apply_comments_to_pdf(
     pages_affected: List[int] = []
     pending_tmp_path: Optional[str] = None
 
+    if progress_cb:
+        progress_cb(5)
     # Büyük PDF'lerde (>=120 sayfa) koordinatları paralel tara, sonra tek seferde yaz
     parallel_hits: Optional[Dict[int, List[Tuple[List[pymupdf.Rect], Optional[str], Optional[str]]]]] = None
-    if choose_worker_count(num_pages) > 1:
+    if choose_worker_count(len(scan_pages)) > 1:
         try:
             parallel_hits = _collect_matches_parallel(
                 input_pdf,
@@ -701,17 +1150,30 @@ def apply_comments_to_pdf(
                 whole_word,
                 prefix_match,
                 family_map,
+                include_word_family=include_word_family,
+                word_family_lang=word_family_lang,
+                page_indices=scan_pages,
             )
+            if progress_cb:
+                progress_cb(65)
         except Exception:
             parallel_hits = None
 
     try:
-        page_indices = sorted(parallel_hits) if parallel_hits is not None else range(num_pages)
-        for page_idx in page_indices:
+        pdf_sig = _get_pdf_sig(input_pdf)
+        page_indices = sorted(parallel_hits) if parallel_hits is not None else scan_pages
+        total_steps = max(1, len(page_indices))
+        step_mod = max(1, total_steps // 25)
+        for idx_pos, page_idx in enumerate(page_indices):
             page = doc[page_idx]
             if parallel_hits is not None:
                 page_items: List[Tuple[List[pymupdf.Rect], str]] = [
-                    (rects, f"{comment_text} ({pos_label})" if pos_label else comment_text)
+                    (
+                        rects,
+                        _format_comment_with_pos(comment_text, pos_label, pos_tag_lang)
+                        if include_word_family
+                        else comment_text,
+                    )
                     for rects, pos_label, _form in parallel_hits[page_idx]
                 ]
             else:
@@ -721,17 +1183,35 @@ def apply_comments_to_pdf(
                     case_sensitive=case_sensitive,
                     whole_word=whole_word,
                     prefix_match=prefix_match,
+                    pdf_sig=pdf_sig,
                 )
                 fam_matches = (
-                    _find_family_matches_on_page(page, family_map, matches)
-                    if family_map
+                    _find_family_matches_on_page(
+                        page, family_map, matches, search_term, word_family_lang, pdf_sig=pdf_sig
+                    )
+                    if include_word_family
                     else []
                 )
                 if not matches and not fam_matches:
                     continue
-                page_items = [(rects, comment_text) for rects in matches]
-                for rects, pos_label, _form in fam_matches:
-                    page_items.append((rects, f"{comment_text} ({pos_label})"))
+                if include_word_family:
+                    page_items = [
+                        (
+                            rects,
+                            _format_comment_with_pos(
+                                comment_text,
+                                _pos_for_rects(page, rects, search_term, word_family_lang),
+                                pos_tag_lang,
+                            ),
+                        )
+                        for rects in matches
+                    ]
+                    for rects, pos_label, _form in fam_matches:
+                        page_items.append(
+                            (rects, _format_comment_with_pos(comment_text, pos_label, pos_tag_lang))
+                        )
+                else:
+                    page_items = [(rects, comment_text) for rects in matches]
 
             page_added = False
             for rects, item_comment in page_items:
@@ -750,7 +1230,11 @@ def apply_comments_to_pdf(
                     # Varsayılan: Vurgulu yorum (Highlight + Not)
                     annot = page.add_highlight_annot(rects)
 
-                annot.set_info(content=item_comment, title=author)
+                annot.set_info(
+                    content=item_comment,
+                    title=author,
+                    subject=search_term.strip(),
+                )
                 annot.set_colors(stroke=color_rgb)
                 annot.update()
 
@@ -759,9 +1243,15 @@ def apply_comments_to_pdf(
 
             if page_added:
                 pages_affected.append(page_idx + 1)
+            if progress_cb and (idx_pos % step_mod == 0 or idx_pos == total_steps - 1):
+                base_pct = 65 if parallel_hits is not None else 5
+                span = 90 - base_pct
+                progress_cb(base_pct + int(((idx_pos + 1) / total_steps) * span))
 
         # Hiç yeni yorum eklenmediyse dosyaya dokunma (gereksiz yeniden yazma ve kayıp riski yok)
         if added_count == 0:
+            if progress_cb:
+                progress_cb(100)
             return ProcessSummary(
                 total_matches=total_matches,
                 added_count=0,
@@ -771,11 +1261,13 @@ def apply_comments_to_pdf(
             )
 
         # Kaydet: geçici dosyaya yaz, sonra hedef dosyanın üzerine koy
+        if progress_cb:
+            progress_cb(94)
         target_dir = str(Path(output_pdf).parent)
         fd, tmp_path = tempfile.mkstemp(suffix=".pdf", prefix=".tmp_yorum_", dir=target_dir)
         os.close(fd)
         try:
-            doc.save(tmp_path, garbage=3, deflate=True)
+            doc.save(tmp_path, garbage=1, deflate=True)
             doc.close()
             doc = None  # finally bloğunda tekrar kapatma
             try:
@@ -799,6 +1291,8 @@ def apply_comments_to_pdf(
         if doc is not None:
             doc.close()
 
+    if progress_cb:
+        progress_cb(100)
     return ProcessSummary(
         total_matches=total_matches,
         added_count=added_count,
@@ -818,7 +1312,7 @@ def _save_doc_with_defer(doc: pymupdf.Document, output_pdf: str, defer_if_locked
     os.close(fd)
     pending: Optional[str] = None
     try:
-        doc.save(tmp_path, garbage=3, deflate=True)
+        doc.save(tmp_path, garbage=1, deflate=True)
         doc.close()
         try:
             os.replace(tmp_path, output_pdf)
@@ -920,6 +1414,7 @@ def _recreate_annot_with_style(
     """Mevcut anotasyonu koruyarak yeni tipe (Highlight / Underline / Sticky Note) dönüştürür."""
     info = annot.info or {}
     author = (info.get("title") or "").strip()
+    subject = (info.get("subject") or "").strip()
     if new_color and len(new_color) == 3:
         color_rgb = (float(new_color[0]), float(new_color[1]), float(new_color[2]))
     else:
@@ -941,7 +1436,7 @@ def _recreate_annot_with_style(
         else:
             new_annot = page.add_highlight_annot(rects)
 
-    new_annot.set_info(content=new_content, title=author)
+    new_annot.set_info(content=new_content, title=author, subject=subject)
     new_annot.set_colors(stroke=color_rgb)
     new_annot.update()
     page.delete_annot(annot)
@@ -953,6 +1448,7 @@ def replace_comments_batch(
     items: List[dict],
     case_sensitive: bool = False,
     defer_if_locked: bool = True,
+    progress_cb: Optional[Callable[[int], None]] = None,
 ) -> ProcessSummary:
     """
     PDF'teki mevcut yorumların metnini ve/veya tipini toplu değiştirir (tek açma/kaydetme ile).
@@ -984,16 +1480,35 @@ def replace_comments_batch(
             if raw_color and len(raw_color) == 3
             else None
         )
+        word_norm = _norm_target(it["word"]) if it.get("word") else None
+        inc_fam = bool(it.get("include_word_family", False)) and bool(word_norm)
+        fam_lang = (it.get("word_family_lang") or "en").strip().lower()
+        pos_lang = (it.get("pos_tag_lang") or "tr").strip().lower()
+        fam_map = get_word_family(word_norm, fam_lang) if (inc_fam and word_norm and fam_lang != "tr") else {}
+        target_page = it.get("page_index")
+        raw_rect = it.get("rect")
+        target_rect = (
+            pymupdf.Rect(raw_rect[0], raw_rect[1], raw_rect[2], raw_rect[3])
+            if raw_rect and len(raw_rect) == 4
+            else None
+        )
         prepared.append(
             (
                 re.compile(re.escape(_nfc(old_clean)), flags),
+                _nfc(old_clean),
                 new_clean,
                 bool(it.get("partial", False)),
-                _norm_target(it["word"]) if it.get("word") else None,
+                word_norm,
                 old_style,
                 new_style,
                 new_color,
                 is_delete,
+                inc_fam,
+                fam_lang,
+                fam_map,
+                pos_lang,
+                target_page,
+                target_rect,
             )
         )
     if not prepared:
@@ -1011,11 +1526,39 @@ def replace_comments_batch(
     pages_affected: List[int] = []
     pending_tmp_path: Optional[str] = None
     try:
-        for page_idx in range(len(doc)):
+        # Sayfa bazlı hedefleme varsa tüm 1400 sayfayı değil yalnızca ilgili sayfaları gez
+        items_by_page: Dict[int, list] = {}
+        global_items: list = []
+        for entry in prepared:
+            tp_idx = entry[13]
+            if tp_idx is not None:
+                items_by_page.setdefault(int(tp_idx), []).append(entry)
+            else:
+                global_items.append(entry)
+
+        if global_items:
+            visit_pages = list(range(len(doc)))
+        else:
+            visit_pages = sorted(p for p in items_by_page if 0 <= p < len(doc))
+
+        total_pg = max(1, len(visit_pages))
+        step_mod = max(1, total_pg // 25)
+        if progress_cb:
+            progress_cb(5)
+        for loop_i, page_idx in enumerate(visit_pages):
             page = doc[page_idx]
+            if page.first_annot is None:
+                if progress_cb and (loop_i % step_mod == 0 or loop_i == total_pg - 1):
+                    progress_cb(5 + int(((loop_i + 1) / total_pg) * 85))
+                continue
             annots = list(page.annots() or [])
             if not annots:
+                if progress_cb and (loop_i % step_mod == 0 or loop_i == total_pg - 1):
+                    progress_cb(5 + int(((loop_i + 1) / total_pg) * 85))
                 continue
+            page_items = (global_items + items_by_page.get(page_idx, [])) if global_items else items_by_page.get(page_idx, [])
+            page_lines_loaded = False
+            page_lines = None
             page_changed = False
             for annot in annots:
                 original = (annot.info or {}).get("content") or ""
@@ -1036,24 +1579,96 @@ def replace_comments_batch(
                 should_delete = False
                 matched_word_hint: Optional[str] = None
 
-                for pattern, new_clean, partial, word, old_style, new_style, new_color, is_delete in prepared:
+                for (
+                    pattern,
+                    old_clean,
+                    new_clean,
+                    partial,
+                    word,
+                    old_style,
+                    new_style,
+                    new_color,
+                    is_delete,
+                    inc_fam,
+                    fam_lang,
+                    fam_map,
+                    pos_lang,
+                    target_page,
+                    target_rect,
+                ) in page_items:
+                    if target_page is not None and page_idx != target_page:
+                        continue
+                    if target_rect is not None and not _rects_overlap(annot.rect, target_rect, threshold=0.5):
+                        continue
                     if old_style is not None and cur_style != old_style:
                         continue
-                    if word is not None:
-                        if target_norm is None:
-                            target_norm = _norm_target(_extract_annot_target_text(page, annot))
-                        if not _words_equal_ci(target_norm, word):
-                            continue
+
+                    # Önce ucuz yorum metni kontrolü — uyuşmuyorsa sayfa metni (rawdict) hiç çıkarılmaz!
+                    stripped_cur = current.strip()
+                    old_base = ""
+                    new_base = ""
                     if partial:
                         if not pattern.search(current):
                             continue
+                    elif not inc_fam:
+                        if pattern.fullmatch(stripped_cur) is None:
+                            continue
+                    else:
+                        old_base = _POS_TAG_END_RE.sub("", old_clean).strip() or old_clean
+                        new_base = _POS_TAG_END_RE.sub("", new_clean).strip() or new_clean
+                        m_pre = _POS_TAG_END_RE.search(stripped_cur)
+                        cur_pre = stripped_cur[: m_pre.start()].strip() if m_pre else stripped_cur
+                        if not (pattern.fullmatch(stripped_cur) or _words_equal_ci(cur_pre, old_base)):
+                            continue
+
+                    fam_pos: Optional[str] = None
+                    if word is not None:
+                        if target_norm is None:
+                            if not page_lines_loaded and len(annots) >= 3:
+                                page_lines_loaded = True
+                                page_lines = _build_page_lines(page)
+                            target_norm = _norm_target(
+                                _extract_annot_target_text(page, annot, page_lines=page_lines)
+                            )
+                        if not _words_equal_ci(target_norm, word):
+                            if not inc_fam:
+                                continue
+                            if fam_lang == "tr":
+                                fam_pos = match_turkish_derivative(word, target_norm)
+                            else:
+                                fam_pos = fam_map.get(target_norm.lower())
+                            if not fam_pos:
+                                continue
+
+                    if partial:
                         if not is_delete:
                             current = pattern.sub(lambda _m, n=new_clean: n, current)
                     else:
-                        if pattern.fullmatch(current.strip()) is None:
-                            continue
-                        if not is_delete:
-                            current = new_clean
+                        if fam_pos:
+                            # Türev kelimede eski yorum "eski", "eski (sıfat)", "eski (sf.)", "eski (adj.)" olabilir
+                            equiv_tags = ALL_POS_EQUIVALENTS.get(fam_pos, (fam_pos,))
+                            tag_match = any(
+                                _words_equal_ci(stripped_cur, f"{old_base} ({tg})")
+                                for tg in equiv_tags
+                            )
+                            if not (pattern.fullmatch(stripped_cur) or _words_equal_ci(stripped_cur, old_base) or tag_match):
+                                continue
+                            if not is_delete:
+                                current = _format_comment_with_pos(new_base, fam_pos, pos_lang)
+                        elif inc_fam:
+                            # Kök kelimenin kendisinde de (isim)/(fiil)/(?) etiketi olabilir
+                            m_pos = _POS_TAG_END_RE.search(stripped_cur)
+                            cur_base = stripped_cur[: m_pos.start()].strip() if m_pos else stripped_cur
+                            if not (pattern.fullmatch(stripped_cur) or _words_equal_ci(cur_base, old_base)):
+                                continue
+                            if not is_delete:
+                                if m_pos and not _POS_TAG_END_RE.search(new_clean):
+                                    current = f"{new_base} ({m_pos.group(1)})"
+                                else:
+                                    current = new_clean
+                        else:
+                            if not is_delete:
+                                current = new_clean
                     matched_any = True
                     if is_delete:
                         should_delete = True
@@ -1062,7 +1677,9 @@ def replace_comments_batch(
                         desired_style = new_style
                     if new_color:
                         desired_color = new_color
-                    if word:
+                    if target_norm:
+                        matched_word_hint = target_norm
+                    elif word:
                         matched_word_hint = word
 
                 if not matched_any:
@@ -1101,8 +1718,12 @@ def replace_comments_batch(
                 page_changed = True
             if page_changed:
                 pages_affected.append(page_idx + 1)
+            if progress_cb and (loop_i % step_mod == 0 or loop_i == total_pg - 1):
+                progress_cb(5 + int(((loop_i + 1) / total_pg) * 85))
 
         if changed == 0:
+            if progress_cb:
+                progress_cb(100)
             return ProcessSummary(
                 total_matches=found,
                 added_count=0,
@@ -1111,12 +1732,16 @@ def replace_comments_batch(
                 pending_tmp_path=None,
             )
 
+        if progress_cb:
+            progress_cb(94)
         pending_tmp_path = _save_doc_with_defer(doc, output_pdf, defer_if_locked)
         doc = None  # _save_doc_with_defer kapattı
     finally:
         if doc is not None:
             doc.close()
 
+    if progress_cb:
+        progress_cb(100)
     return ProcessSummary(
         total_matches=found,
         added_count=changed,
@@ -1143,4 +1768,297 @@ def replace_comments_in_pdf(
         [{"old": old_text, "new": new_text, "partial": partial, "word": word}],
         case_sensitive=case_sensitive,
         defer_if_locked=defer_if_locked,
+    )
+
+
+def extract_context_snippet(
+    pdf_path: str,
+    page_index: int,
+    rect: Optional[Tuple[float, float, float, float]],
+    word_hint: str = "",
+    max_words_each_side: int = 16,
+) -> Tuple[str, str, str]:
+    """
+    Sadece belirtilen TEK sayfadan, belirtilen anotasyon koordinatının (rect)
+    etrafındaki cümle bağlamını anlık (~2-5 ms) çıkarır.
+    Aynı sayfada aynı kelime birden fazla kez geçse bile her geçişin kendi cümlesini döner.
+    Dönüş: (onceki_metin, eslesen_kelime, sonraki_metin)
+    """
+    doc = _open_pdf(pdf_path)
+    try:
+        if page_index < 0 or page_index >= len(doc):
+            return "", word_hint, ""
+        page = doc[page_index]
+        raw_words = sorted(page.get_text("words"), key=lambda w: (w[5], w[6], w[7]))
+        if not raw_words:
+            return "", word_hint, ""
+
+        # Satır sonu kırılmış vurgular için varsa anotasyonun gerçek quad dikdörtgenlerini bul
+        match_rects: List[pymupdf.Rect] = []
+        if rect and len(rect) == 4:
+            target_r = pymupdf.Rect(rect)
+            for annot in page.annots() or []:
+                if _rects_overlap(annot.rect, target_r, threshold=0.65):
+                    verts = annot.vertices
+                    if verts and len(verts) >= 4:
+                        for i in range(0, len(verts) - 3, 4):
+                            match_rects.append(pymupdf.Quad(verts[i : i + 4]).rect)
+                    break
+            if not match_rects:
+                match_rects = [target_r]
+
+        hit_indices: List[int] = []
+        if match_rects:
+            for idx, w in enumerate(raw_words):
+                wr = pymupdf.Rect(w[:4])
+                wcy = (wr.y0 + wr.y1) * 0.5
+                ww = max(1e-3, wr.x1 - wr.x0)
+                for mr in match_rects:
+                    if mr.y0 - 2.0 <= wcy <= mr.y1 + 2.0:
+                        ov_x = min(wr.x1, mr.x1) - max(wr.x0, mr.x0)
+                        if ov_x / ww >= 0.35:
+                            hit_indices.append(idx)
+                            break
+
+        if not hit_indices and rect and len(rect) == 4:
+            # Yedek: rect merkezine en yakın kelime (ör. Sticky Note)
+            tx = (rect[0] + rect[2]) * 0.5
+            ty = (rect[1] + rect[3]) * 0.5
+            best_i = min(
+                range(len(raw_words)),
+                key=lambda i: (((raw_words[i][0] + raw_words[i][2]) * 0.5 - tx) ** 2)
+                + (((raw_words[i][1] + raw_words[i][3]) * 0.5 - ty) ** 2),
+            )
+            hit_indices = [best_i]
+
+        if not hit_indices:
+            return "", word_hint, ""
+
+        start_hit = min(hit_indices)
+        end_hit = max(hit_indices)
+        hit_block = raw_words[start_hit][5]
+
+        # Geriye doğru cümle başına yürü
+        lo = start_hit
+        truncated_left = False
+        while lo > 0 and (start_hit - lo) < max_words_each_side:
+            prev_w = raw_words[lo - 1]
+            if prev_w[5] != hit_block:
+                break
+            txt = prev_w[4]
+            if txt.endswith((".", "!", "?")) and len(txt) > 2:
+                break
+            lo -= 1
+        else:
+            if lo > 0 and raw_words[lo - 1][5] == hit_block:
+                truncated_left = True
+
+        # İleriye doğru cümle sonuna yürü
+        hi = end_hit
+        truncated_right = False
+        while hi + 1 < len(raw_words) and (hi - end_hit) < max_words_each_side:
+            cur_txt = raw_words[hi][4]
+            if hi > end_hit and cur_txt.endswith((".", "!", "?")) and len(cur_txt) > 2:
+                break
+            nxt_w = raw_words[hi + 1]
+            if nxt_w[5] != raw_words[end_hit][5]:
+                break
+            hi += 1
+        else:
+            if hi + 1 < len(raw_words) and raw_words[hi + 1][5] == raw_words[end_hit][5]:
+                if not raw_words[hi][4].endswith((".", "!", "?")):
+                    truncated_right = True
+
+        def _join_tokens(tokens: List[str]) -> str:
+            merged: List[str] = []
+            for t in tokens:
+                if merged and len(merged[-1]) >= 2 and merged[-1].endswith(_HYPHEN_CHARS):
+                    merged[-1] = merged[-1][:-1] + t
+                else:
+                    merged.append(t)
+            return " ".join(merged)
+
+        before = _join_tokens([raw_words[i][4] for i in range(lo, start_hit)])
+        hit_str = _join_tokens([raw_words[i][4] for i in range(start_hit, end_hit + 1)])
+        after = _join_tokens([raw_words[i][4] for i in range(end_hit + 1, hi + 1)])
+        if truncated_left and before:
+            before = "..." + before
+        if truncated_right and after:
+            after = after + "..."
+        return before, hit_str, after
+    finally:
+        doc.close()
+
+
+def apply_batch_comments_to_pdf(
+    input_pdf: str,
+    output_pdf: str,
+    entries: List[dict],
+    default_style: str = ANNOT_TYPE_HIGHLIGHT,
+    default_color_rgb: Tuple[float, float, float] = COMMENT_COLORS["Sarı"],
+    author: str = "",
+    case_sensitive: bool = False,
+    whole_word: bool = True,
+    prefix_match: bool = True,
+    include_word_family: bool = False,
+    word_family_lang: str = "en",
+    pos_tag_lang: str = "tr",
+    page_range: str = "",
+    use_entry_styles: bool = True,
+    skip_duplicates: bool = True,
+    defer_if_locked: bool = True,
+    progress_cb: Optional[Callable[[int], None]] = None,
+) -> ProcessSummary:
+    """
+    Birden fazla (kelime, yorum) çiftini PDF'i TEK seferde açıp her sayfayı TEK seferde
+    tarayarak hızlıca uygular ve tek seferde kaydeder.
+    Her entry: {"word": str, "comment": str, "style": Optional[str], "color_key": Optional[str]}
+    """
+    if not entries:
+        return ProcessSummary(0, 0, 0, [], None, words_matched=0, total_words=0)
+    if os.path.exists(output_pdf) and not os.access(output_pdf, os.W_OK):
+        raise PdfReadOnlyError(
+            "PDF dosyası 'Salt okunur'. Dosyaya sağ tıklayıp Özellikler'den "
+            "'Salt okunur' işaretini kaldırın."
+        )
+
+    doc = _open_pdf(input_pdf)
+    num_pages = len(doc)
+    try:
+        target_pages = parse_page_range(page_range, num_pages)
+    except Exception:
+        doc.close()
+        raise
+    scan_pages = target_pages if target_pages is not None else list(range(num_pages))
+    if not scan_pages:
+        doc.close()
+        if progress_cb:
+            progress_cb(100)
+        return ProcessSummary(0, 0, 0, [], None, words_matched=0, total_words=len(entries))
+
+    prepared = []
+    for e in entries:
+        w = (e.get("word") or "").strip()
+        c = (e.get("comment") or "").strip()
+        if not w or not c:
+            continue
+        e_style = (e.get("style") or default_style) if use_entry_styles else default_style
+        e_ckey = e.get("color_key") if use_entry_styles else None
+        e_rgb = COMMENT_COLORS.get(e_ckey, default_color_rgb) if e_ckey else default_color_rgb
+        fam_map = get_word_family(w, word_family_lang) if include_word_family else {}
+        prepared.append((w, c, e_style, e_rgb, fam_map))
+
+    if not prepared:
+        doc.close()
+        return ProcessSummary(0, 0, 0, [], None, words_matched=0, total_words=0)
+
+    total_matches = 0
+    added_count = 0
+    skipped_duplicates = 0
+    pages_affected: List[int] = []
+    matched_word_indices: set[int] = set()
+    pending_tmp_path: Optional[str] = None
+
+    try:
+        pdf_sig = _get_pdf_sig(input_pdf)
+        total_steps = max(1, len(scan_pages))
+        step_mod = max(1, total_steps // 25)
+        if progress_cb:
+            progress_cb(5)
+
+        for pos, page_idx in enumerate(scan_pages):
+            page = doc[page_idx]
+            page_added = False
+            for w_idx, (word, comment_text, annot_style, color_rgb, fam_map) in enumerate(prepared):
+                matches = _find_matches_on_page(
+                    page,
+                    word,
+                    case_sensitive=case_sensitive,
+                    whole_word=whole_word,
+                    prefix_match=prefix_match,
+                    pdf_sig=pdf_sig,
+                )
+                fam_matches = (
+                    _find_family_matches_on_page(
+                        page, fam_map, matches, word, word_family_lang, pdf_sig=pdf_sig
+                    )
+                    if include_word_family
+                    else []
+                )
+                if not matches and not fam_matches:
+                    continue
+                matched_word_indices.add(w_idx)
+                if include_word_family:
+                    page_items: List[Tuple[List[pymupdf.Rect], str]] = [
+                        (
+                            rects,
+                            _format_comment_with_pos(
+                                comment_text,
+                                _pos_for_rects(page, rects, word, word_family_lang),
+                                pos_tag_lang,
+                            ),
+                        )
+                        for rects in matches
+                    ]
+                    for rects, pos_label, _form in fam_matches:
+                        page_items.append(
+                            (rects, _format_comment_with_pos(comment_text, pos_label, pos_tag_lang))
+                        )
+                else:
+                    page_items = [(rects, comment_text) for rects in matches]
+
+                for rects, item_comment in page_items:
+                    total_matches += 1
+                    if skip_duplicates and _has_duplicate_comment(page, rects, item_comment):
+                        skipped_duplicates += 1
+                        continue
+                    if annot_style == ANNOT_TYPE_UNDERLINE:
+                        annot = page.add_underline_annot(rects)
+                    elif annot_style == ANNOT_TYPE_STICKY_NOTE:
+                        anchor = pymupdf.Point(rects[-1].x1 + 2, rects[-1].y0)
+                        annot = page.add_text_annot(anchor, item_comment, icon="Comment")
+                    else:
+                        annot = page.add_highlight_annot(rects)
+                    annot.set_info(content=item_comment, title=author, subject=word)
+                    annot.set_colors(stroke=color_rgb)
+                    annot.update()
+                    added_count += 1
+                    page_added = True
+
+            if page_added:
+                pages_affected.append(page_idx + 1)
+            if progress_cb and (pos % step_mod == 0 or pos == total_steps - 1):
+                progress_cb(5 + int(((pos + 1) / total_steps) * 85))
+
+        if added_count == 0:
+            if progress_cb:
+                progress_cb(100)
+            return ProcessSummary(
+                total_matches=total_matches,
+                added_count=0,
+                skipped_duplicates=skipped_duplicates,
+                pages_affected=[],
+                pending_tmp_path=None,
+                words_matched=len(matched_word_indices),
+                total_words=len(prepared),
+            )
+
+        if progress_cb:
+            progress_cb(94)
+        pending_tmp_path = _save_doc_with_defer(doc, output_pdf, defer_if_locked)
+        doc = None
+    finally:
+        if doc is not None:
+            doc.close()
+
+    if progress_cb:
+        progress_cb(100)
+    return ProcessSummary(
+        total_matches=total_matches,
+        added_count=added_count,
+        skipped_duplicates=skipped_duplicates,
+        pages_affected=pages_affected,
+        pending_tmp_path=pending_tmp_path,
+        words_matched=len(matched_word_indices),
+        total_words=len(prepared),
     )

@@ -1,0 +1,49 @@
+name: Build Windows Executable
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Create venv and install dependencies
+        shell: pwsh
+        run: |
+          python -m venv .venv
+          .\.venv\Scripts\python.exe -m pip install --upgrade pip
+          .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+
+      - name: Run PDF engine tests
+        shell: pwsh
+        run: |
+          .\.venv\Scripts\python.exe test_engine.py
+
+      - name: Build PDF_Toplu_Yorum.exe
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File build_exe.ps1
+          $hash = (Get-FileHash PDF_Toplu_Yorum.exe -Algorithm SHA256).Hash
+          "$hash  PDF_Toplu_Yorum.exe" | Out-File -Encoding ascii SHA256SUMS.txt
+          Get-Content SHA256SUMS.txt
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: PDF_Toplu_Yorum-windows
+          path: |
+            PDF_Toplu_Yorum.exe
+            SHA256SUMS.txt

@@ -1,8 +1,23 @@
+# Python
 .venv/
+venv/
 __pycache__/
 *.py[cod]
+
+# Build output (publish the .exe via GitHub Releases instead)
 *.exe
 build/
 dist/
 _build_tmp/
-*.spec
+_dist_tmp/
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# Misc
+*.log
+*.tmp
